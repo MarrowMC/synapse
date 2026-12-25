@@ -1,0 +1,8 @@
+/// synapsed: tiny out-of-process, agent-agnostic companion for Synapse.
+/// Reuses Marrow control.json + Hex local transcription API v2 with zero external deps.
+Package {
+    name: "synapsed"
+    entry: "synapsed.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock]
+    deps: []
+}

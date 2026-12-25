@@ -1,0 +1,144 @@
+/// Agent-agnostic dispatch adapter for `synapsed`.
+///
+/// Works with Claude Code, Codex, OpenCode, Cursor (via file queue / MCP),
+/// or any custom CLI. Prompts are passed directly as argv items (never via shell).
+namespace synapsed
+
+/// Maximum UTF-8 byte length kept for a single status/reply message written to `status.tsv`.
+pub const REPLY_MAX_BYTES: u64 = 900u64
+
+/// Maximum time allowed for one agent invocation before timing out cleanly (5 minutes).
+pub const AGENT_TIMEOUT_NS: u64 = 300_000_000_000u64
+
+/// Supported coding-agent execution modes.
+pub enum AgentKind {
+    /// Claude Code headless CLI (`claude -p <prompt> --output-format text`).
+    Claude
+    /// Codex headless CLI (`codex exec <prompt>`).
+    Codex
+    /// OpenCode headless CLI (`opencode run <prompt>`).
+    OpenCode
+    /// Universal custom CLI (`program`, `args` with optional `{prompt}` placeholder).
+    Custom { program: str, args: Vec<str> }
+    /// Universal inbox file queue for Cursor, MCP agents, or external scripts.
+    FileQueue { dir: str }
+}
+
+/// Parses `--agent <spec>`: `claude`, `codex`, `opencode`, `queue`, `queue:<dir>`, or `cmd:<prog> [args...]`.
+pub fn parse_agent_kind(spec_raw: str) -> Result<AgentKind, str> {
+    let spec: str = spec_raw.trim()
+    if spec == "claude" { return .Ok(.Claude) }
+    if spec == "codex" { return .Ok(.Codex) }
+    if spec == "opencode" { return .Ok(.OpenCode) }
+    if spec == "queue" || spec == "file" { return .Ok(.FileQueue { dir: ".synapse" }) }
+    if spec.starts_with("queue:") {
+        let dir: str = spec[6u64..].trim()
+        if dir.len() == 0u64 { return .Err("queue: requires a directory path") }
+        return .Ok(.FileQueue { dir })
+    }
+    if spec.starts_with("cmd:") {
+        let parts: Vec<str> = spec[4u64..].trim().split(" ")
+        let clean: Vec<str> = Vec.new<str>()
+        for i in 0u64..parts.len() {
+            if parts[i].len() > 0u64 { clean.push(parts[i].clone()) }
+        }
+        if clean.len() == 0u64 { return .Err("cmd: requires a program name") }
+        let program: str = clean[0u64].clone()
+        let args: Vec<str> = Vec.new<str>()
+        for i in 1u64..clean.len() {
+            args.push(clean[i].clone())
+        }
+        return .Ok(.Custom { program, args })
+    }
+    .Err("unknown --agent '${spec}' (expected claude|codex|opencode|queue[:dir]|cmd:<prog> ...)")
+}
+
+/// Builds a shell-free `std.sys.Command` for a CLI-backed `AgentKind`.
+/// Returns `.None` for `FileQueue` (handled via `inbox.ndjson` instead of spawning).
+pub fn build_agent_command(kind: AgentKind, prompt: str, cwd: str) -> Option<std.sys.Command> {
+    let (program, args): (str, Vec<str>) = match kind {
+        .Claude => ("claude", ["-p", prompt.clone(), "--output-format", "text"]),
+        .Codex => ("codex", ["exec", prompt.clone()]),
+        .OpenCode => ("opencode", ["run", prompt.clone()]),
+        .Custom { program, args: template } => {
+            let out_args: Vec<str> = Vec.new<str>()
+            let substituted: bool = false
+            for i in 0u64..template.len() {
+                if template[i] == "{prompt}" {
+                    out_args.push(prompt.clone())
+                    substituted = true
+                } else {
+                    out_args.push(template[i].clone())
+                }
+            }
+            if !substituted { out_args.push(prompt.clone()) }
+            (program.clone(), out_args)
+        },
+        .FileQueue { .. } => return .None,
+    }
+    .Some(std.sys.Command {
+        program,
+        args,
+        cwd: cwd.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: AGENT_TIMEOUT_NS,
+    })
+}
+
+/// Formats one universal `inbox.ndjson` line for Cursor / MCP / custom queue consumers.
+pub fn format_inbox_json(seq: u64, prompt: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prompt.len() + 64u64)
+    b.push_str("{\"seq\":")
+    b.push_u64(seq)
+    b.push_str(",\"prompt\":")
+    push_json_str(mut b, prompt)
+    b.push_byte('}')
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Collapses agent output into one clean, ANSI-free, UTF-8-safe line within `REPLY_MAX_BYTES`.
+pub fn summarize_reply(raw: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), REPLY_MAX_BYTES))
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    let prev_space: bool = true
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if b == 0x1Bu8 && i + 1u64 < n && raw.byte(i + 1u64) == '[' {
+            i += 2u64
+            while i < n {
+                let c: u8 = raw.byte(i)
+                i += 1u64
+                if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { break }
+            }
+            continue
+        }
+        if b == '\n' || b == '\r' || b == '\t' || b == ' ' {
+            if !prev_space && out.len() < REPLY_MAX_BYTES {
+                out.push_byte(' ')
+                prev_space = true
+            }
+            i += 1u64
+            continue
+        }
+        if b < 0x20u8 || b == 0x7Fu8 {
+            i += 1u64
+            continue
+        }
+        if out.len() >= REPLY_MAX_BYTES { break }
+        out.push_byte(b)
+        prev_space = false
+        i += 1u64
+    }
+    let slice_len: u64 = out.len()
+    while slice_len > 0u64 && out.view_of()[slice_len - 1u64] == ' ' {
+        slice_len -= 1u64
+    }
+    let safe_end: u64 = slice_len
+    while safe_end > 0u64 && !std.bytes.is_valid_utf8(out.view_of()[0u64..safe_end]) {
+        safe_end -= 1u64
+    }
+    if safe_end == 0u64 { return "done" }
+    try { std.text.from_utf8_slice(out.view_of()[0u64..safe_end])? } catch { std.Malformed { .. } => "done" }
+}

@@ -1,0 +1,94 @@
+namespace synapsed
+
+// High-signal tests for local-first Hex STT codecs, WAV encoding, agent-agnostic dispatch, and SYN1 log parsing.
+
+test "downsample_48_to_16 and energy VAD handle silence vs speech" {
+    let quiet: Vec<i16> = Vec.filled<i16>(480u64, 0i16)
+    assert !has_speech(quiet.view_of(), -45.0f32)
+    let loud: Vec<i16> = Vec.filled<i16>(480u64, 8000i16)
+    assert has_speech(loud.view_of(), -45.0f32)
+
+    let src: [i16; 9] = [300i16, 600i16, 900i16, -300i16, -600i16, -900i16, 100i16, 200i16, 300i16]
+    let dst: Vec<i16> = Vec.new<i16>()
+    downsample_48_to_16(src, mut dst)
+    assert dst.len() == 3u64
+    assert dst[0u64] == 600i16
+    assert dst[1u64] == -600i16
+    assert dst[2u64] == 200i16
+}
+
+test "encode_wav_mono_i16 produces valid 44-byte RIFF header and samples" {
+    let samples: [i16; 2] = [0x0102i16, -1i16]
+    let wav: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_wav_mono_i16(samples, STT_SAMPLE_RATE, mut wav)
+    let raw: [u8] = wav.view_of()
+    assert raw.len() == 48u64
+    assert std.bytes.eq(raw[0u64..4u64], "RIFF")
+    assert std.bytes.eq(raw[8u64..12u64], "WAVE")
+    assert std.bytes.eq(raw[12u64..16u64], "fmt ")
+    assert std.bytes.eq(raw[36u64..40u64], "data")
+    assert raw[40u64] == 4u8 && raw[41u64] == 0u8
+    assert raw[44u64] == 0x02u8 && raw[45u64] == 0x01u8
+    assert raw[46u64] == 0xFFu8 && raw[47u64] == 0xFFu8
+}
+
+test "Hex ready line rejects non-loopback URLs, wrong apiVersion, and bad tokens" {
+    let ok: str = "{\"type\":\"ready\",\"url\":\"http://127.0.0.1:49731\",\"token\":\"hex_abc123\",\"apiVersion\":\"2\",\"pid\":42}"
+    let .Some(ep) = parse_hex_ready_line(ok) else {
+        assert false
+        return
+    }
+    assert ep.port == 49731u16
+    assert ep.token == "hex_abc123"
+
+    assert parse_hex_ready_line("{\"type\":\"ready\",\"url\":\"http://evil.example:49731\",\"token\":\"hex_a\",\"apiVersion\":\"2\"}") is .None
+    assert parse_hex_ready_line("{\"type\":\"ready\",\"url\":\"http://127.0.0.1:49731\",\"token\":\"hex_a\",\"apiVersion\":\"1\"}") is .None
+    assert parse_hex_ready_line("{\"type\":\"ready\",\"url\":\"http://127.0.0.1:49731\",\"token\":\"bad space\",\"apiVersion\":\"2\"}") is .None
+
+    assert parse_hex_transcript("{\"transcript\":\"  tighten jump arc  \",\"durationMs\":900}") is .Some("tighten jump arc")
+    assert parse_opencode_transcript("{\"data\":{\"text\":\"fix water fog\"}}") is .Some("fix water fog")
+    assert build_hex_transcribe_path("parakeet-tdt_ctc-110m", "en") == "/transcriptions?model=parakeet-tdt_ctc-110m&language=en"
+}
+
+test "agent-agnostic adapter builds shell-free commands and safe queue JSON" {
+    let prompt: str = "fix $(rm -rf /) \"quotes\""
+    let .Ok { value: c_kind } = parse_agent_kind("claude") else { assert false; return }
+    let .Some(c_cmd) = build_agent_command(c_kind, prompt, "/mod") else { assert false; return }
+    assert c_cmd.program == "claude"
+    assert c_cmd.args.len() == 4u64 && c_cmd.args[1u64] == prompt
+
+    let .Ok { value: x_kind } = parse_agent_kind("codex") else { assert false; return }
+    let .Some(x_cmd) = build_agent_command(x_kind, prompt, "/mod") else { assert false; return }
+    assert x_cmd.program == "codex" && x_cmd.args[0u64] == "exec" && x_cmd.args[1u64] == prompt
+
+    let .Ok { value: o_kind } = parse_agent_kind("opencode") else { assert false; return }
+    let .Some(o_cmd) = build_agent_command(o_kind, prompt, "/mod") else { assert false; return }
+    assert o_cmd.program == "opencode" && o_cmd.args[0u64] == "run" && o_cmd.args[1u64] == prompt
+
+    let .Ok { value: q_kind } = parse_agent_kind("queue") else { assert false; return }
+    assert build_agent_command(q_kind, prompt, "/mod") is .None
+    assert format_inbox_json(3u64, "hi \"world\"").contains("\"prompt\":\"hi \\\"world\\\"\"")
+
+    let .Ok { value: cust } = parse_agent_kind("cmd:my-agent --prompt {prompt} --fast") else { assert false; return }
+    let .Some(cust_cmd) = build_agent_command(cust, "hello", ".") else { assert false; return }
+    assert cust_cmd.program == "my-agent" && cust_cmd.args[1u64] == "hello" && cust_cmd.args[2u64] == "--fast"
+    assert parse_agent_kind("bogus") is .Err
+}
+
+test "summarize_reply strips ANSI and control bytes and SYN1 log parser advances seq" {
+    assert summarize_reply("\x1b[32mDone\x1b[0m\n  in\t2s!") == "Done in 2s!"
+    let logs: str = "{\"next_seq\":15,\"entries\":[{\"seq\":10,\"mod_id\":\"other\",\"msg\":\"SYN1\\tPROMPT\\t1\\tignore\"},{\"seq\":11,\"mod_id\":\"synapse\",\"msg\":\"SYN1\\tPROMPT\\t1\\tadd glow\"},{\"seq\":12,\"mod_id\":\"synapse\",\"msg\":\"SYN1\\tCANCEL\\t1\"}]}"
+    let next_seq: u64 = 0u64
+    let evs: Vec<SynEvent> = extract_syn1_events(logs, mut next_seq)
+    assert next_seq == 15u64
+    assert evs.len() == 2u64
+    match evs[0u64] {
+        .Prompt { seq, text } => assert seq == 1u64 && text == "add glow",
+        _ => assert false,
+    }
+    match evs[1u64] {
+        .Cancel { seq } => assert seq == 1u64,
+        _ => assert false,
+    }
+    assert format_status_tsv(1u64, "REPLY", "ok\nline") == "SYN1\t1\tREPLY\tok line\n"
+}

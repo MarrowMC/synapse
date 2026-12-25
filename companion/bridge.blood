@@ -1,0 +1,189 @@
+/// Loopback HTTP/1.1 client and Marrow `control.json` / `SYN1` bridge helpers.
+namespace synapsed
+
+/// Parsed Marrow agent connection details from `<gameDir>/.marrow/control.json`.
+pub struct ControlInfo {
+    /// Bound loopback TCP port (`1..=65535`).
+    pub port: u16
+    /// Bearer auth token written by the running Marrow instance.
+    pub token: str
+}
+
+/// Incoming event emitted by the Synapse mod via `marrow.Core.log`.
+pub enum SynEvent {
+    /// Player submitted a prompt in chat.
+    Prompt { seq: u64, text: str }
+    /// Player cancelled the active request.
+    Cancel { seq: u64 }
+}
+
+/// Minimal HTTP response payload from a loopback call.
+pub struct HttpResp {
+    /// 3-digit HTTP status code (`0` if malformed).
+    pub status: u32
+    /// Raw response body bytes.
+    pub body: Vec<u8>
+}
+
+/// Decodes response body bytes as UTF-8 text (empty string on invalid UTF-8).
+pub fn HttpResp.body_text(r: HttpResp) -> str {
+    try { std.text.from_utf8_slice(r.body.view_of())? } catch { std.Malformed { .. } => "" }
+}
+
+/// Parses `<gameDir>/.marrow/control.json`.
+pub fn parse_control_json(raw: str) -> Option<ControlInfo> {
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let port_u64: u64 = try { c.field("port")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+    if port_u64 == 0u64 || port_u64 > 65535u64 { return .None }
+    let token: str = try { c.field("token")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+    if !is_valid_token(token) { return .None }
+    .Some(ControlInfo { port: port_u64.to_u16(), token })
+}
+
+priv fn parse_u64_dec(s: str) -> Option<u64> {
+    let t: str = s.trim()
+    if t.len() == 0u64 { return .None }
+    try { .Some(std.num.parse_u64(t)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Parses one `SYN1\t...` message line emitted by `marrow.Core.log`.
+pub fn parse_syn1_log_msg(msg: str) -> Option<SynEvent> {
+    let parts: Vec<str> = msg.split("\t")
+    if parts.len() < 3u64 || parts[0u64] != "SYN1" { return .None }
+    let .Some(seq) = parse_u64_dec(parts[2u64]) else { return .None }
+    if seq == 0u64 { return .None }
+    if parts[1u64] == "PROMPT" && parts.len() >= 4u64 {
+        let text: str = parts[3u64].trim()
+        if text.len() == 0u64 { return .None }
+        return .Some(.Prompt { seq, text })
+    }
+    if parts[1u64] == "CANCEL" {
+        return .Some(.Cancel { seq })
+    }
+    .None
+}
+
+/// Extracts `SYN1` events from a Marrow `GET /logs?mod=synapse` JSON payload and advances `next_seq`.
+pub fn extract_syn1_events(logs_json: str, mut next_seq: u64) -> Vec<SynEvent> {
+    let out: Vec<SynEvent> = Vec.new<SynEvent>()
+    let root: std.json.Cursor = std.json.Cursor.new(logs_json)
+    let seen_next: Option<u64> = try { .Some(root.field("next_seq")?.as_u64()?) } catch { std.json.Bad { .. } => .None }
+    if seen_next is .Some(ns) && ns > next_seq { next_seq = ns }
+    let entries: std.json.Cursor = try { root.field("entries")? } catch { std.json.Bad { .. } => return out }
+    loop {
+        let item_opt: Option<std.json.Cursor> = try { entries.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(item) = item_opt else { break }
+        let seq_opt: Option<u64> = try { .Some(item.field("seq")?.as_u64()?) } catch { std.json.Bad { .. } => .None }
+        if seq_opt is .Some(sq) && sq + 1u64 > next_seq { next_seq = sq + 1u64 }
+        let mod_id: str = try { item.field("mod_id")?.as_str()? } catch { std.json.Bad { .. } => continue }
+        if mod_id != "synapse" { continue }
+        let msg: str = try { item.field("msg")?.as_str()? } catch { std.json.Bad { .. } => continue }
+        if parse_syn1_log_msg(msg) is .Some(ev) {
+            out.push(ev)
+        }
+    }
+    out
+}
+
+/// Formats one `config/synapse/status.tsv` line consumed by the Synapse mod.
+pub fn format_status_tsv(seq: u64, kind: str, msg: str) -> str {
+    let clean: str = summarize_reply(msg)
+    "SYN1\t${seq}\t${kind}\t${clean}\n"
+}
+
+/// Atomically writes `config/synapse/status.tsv` inside `game_dir`.
+pub fn write_status_atomic(game_dir: str, seq: u64, kind: str, msg: str) -> Result<(), str> needs { std.sys.Fs } {
+    let dir: str = std.path.join(std.path.join(game_dir, "config"), "synapse")
+    let path: str = std.path.join(dir, "status.tsv")
+    let payload: str = format_status_tsv(seq, kind, msg)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(path, payload)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to write ${path}"),
+    }
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    let i: u64 = 0u64
+    while i + 3u64 < buf.len() {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_status_code(hdr: [u8]) -> u32 {
+    if hdr.len() < 12u64 { return 0u32 }
+    let i: u64 = 0u64
+    while i < hdr.len() && hdr[i] != ' ' { i += 1u64 }
+    i += 1u64
+    if i + 3u64 > hdr.len() { return 0u32 }
+    let d0: u32 = (hdr[i] - '0').to_u32()
+    let d1: u32 = (hdr[i + 1u64] - '0').to_u32()
+    let d2: u32 = (hdr[i + 2u64] - '0').to_u32()
+    if d0 > 9u32 || d1 > 9u32 || d2 > 9u32 { return 0u32 }
+    d0 * 100u32 + d1 * 10u32 + d2
+}
+
+/// Issues one bounded HTTP/1.1 request strictly to `127.0.0.1:<port>`.
+pub fn loopback_http(
+    port: u16,
+    token: str,
+    method: str,
+    path: str,
+    content_type: str,
+    body: [u8],
+    timeout_ms: i64,
+) -> Result<HttpResp, str> needs { std.sys.Net } {
+    if !is_valid_token(token) { return .Err("invalid bearer token") }
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 256u64)
+    req.push_str(method)
+    req.push_byte(' ')
+    req.push_str(path)
+    req.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:")
+    req.push_u64(port.to_u64())
+    req.push_str("\r\nAuthorization: Bearer ")
+    req.push_str(token)
+    req.push_str("\r\nConnection: close\r\n")
+    if body.len() > 0u64 {
+        req.push_str("Content-Type: ")
+        req.push_str(content_type)
+        req.push_str("\r\nContent-Length: ")
+        req.push_u64(body.len())
+        req.push_str("\r\n")
+    }
+    req.push_str("\r\n")
+    req.push_bytes(body)
+
+    let addr: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let timeout: std.os.Timespec = std.os.Timespec { sec: timeout_ms / 1000i64, nsec: (timeout_ms % 1000i64) * 1_000_000i64 }
+    let fd: std.os.Fd = try { std.sys.Net.connect(addr, .Some(timeout))? } catch {
+        std.sys.IoError { .. } => return .Err("connect 127.0.0.1:${port} failed"),
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+    try { std.sys.Net.send(fd, req.view_of())? } catch {
+        std.sys.IoError { .. } => return .Err("send 127.0.0.1:${port} failed"),
+    }
+    let resp_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        if resp_buf.len() >= 1_048_576u64 { return .Err("response exceeded 1 MiB limit") }
+        let got: u64 = try { std.sys.Net.recv(fd, mut resp_buf)? } catch {
+            std.sys.IoError { .. } => return .Err("recv 127.0.0.1:${port} failed"),
+        }
+        if got == 0u64 { break }
+    }
+    let raw: [u8] = resp_buf.view_of()
+    let .Some(body_start) = find_header_end(raw) else { return .Err("malformed HTTP response") }
+    let status: u32 = parse_status_code(raw[0u64..body_start])
+    let out_body: Vec<u8> = Vec.with_capacity<u8>(raw.len() - body_start)
+    for i in body_start..raw.len() { out_body.push(raw[i]) }
+    .Ok(HttpResp { status, body: out_body })
+}
