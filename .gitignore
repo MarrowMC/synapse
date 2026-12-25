@@ -1,0 +1,14 @@
+.blood/
+.marrow/
+build/
+target/
+*.dll
+*.so
+*.dylib
+*.exe
+*.pdb
+*.clot
+*.bmod
+*.log
+*.tmp
+control.json

@@ -1,0 +1,9 @@
+/// Synapse: minimal in-game bridge between Minecraft and your coding agent.
+Package {
+    name: "synapse"
+    caps: []
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "marrow", caps: [] }
+    ]
+}

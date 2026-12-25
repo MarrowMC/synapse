@@ -1,0 +1,169 @@
+/// SYN1 wire codec and strict boundary validation for Synapse.
+///
+/// Mod -> companion events are single TSV lines written via `marrow.Core.log`:
+///   `SYN1\tPROMPT\t<seq>\t<text>`
+///   `SYN1\tCANCEL\t<seq>`
+///
+/// Companion -> mod status is a single TSV line in `config/synapse/status.tsv`:
+///   `SYN1\t<seq>\t<WORKING|RELOADING|REPLY|ERROR|CANCELLED>\t<text>`
+namespace synapse
+
+/// Wire protocol version tag.
+pub const SYN_TAG: str = "SYN1"
+
+/// Relative filename polled under `<gameDir>/config/synapse/`.
+pub const STATUS_FILE: str = "status.tsv"
+
+/// Maximum UTF-8 byte length accepted for a prompt submitted from chat.
+pub const PROMPT_MAX_BYTES: u64 = 256u64
+
+/// Maximum UTF-8 byte length read from `status.tsv` in one poll.
+pub const STATUS_BUF_BYTES: u64 = 1024u64
+
+/// Maximum UTF-8 byte length kept for a single status/reply message.
+pub const MSG_MAX_BYTES: u64 = 900u64
+
+/// Parsed player command intercepted from `.ClientCommand`.
+pub enum UserCmd {
+    /// Submit a new prompt to the coding agent.
+    Prompt { text: str }
+    /// Cancel the active request, if any.
+    Cancel
+    /// Print current bridge state locally.
+    Status
+    /// Show concise one-line usage help locally.
+    Usage
+}
+
+/// Kind of remote status update delivered by the companion.
+@derive(Copy, Eq)
+pub enum RemoteKind {
+    /// Agent is actively processing the request.
+    Working,
+    /// Companion is rebuilding/reloading the mod.
+    Reloading,
+    /// Final concise reply; returns bridge to `Idle`.
+    Reply,
+    /// Request failed; returns bridge to `Idle`.
+    Error,
+    /// Request cancelled; returns bridge to `Idle`.
+    Cancelled,
+}
+
+/// Parsed companion -> mod status record.
+pub struct RemoteStatus {
+    /// Monotonic event sequence number emitted by the companion.
+    pub seq: u64
+    /// Status transition kind.
+    pub kind: RemoteKind
+    /// Concise single-line human message (`1..=MSG_MAX_BYTES`).
+    pub text: str
+}
+
+/// Returns `true` when `raw` is safe single-line UTF-8 text (no control bytes or tabs).
+@budget(max_heap_allocs: 0)
+pub fn is_safe_line(raw: [u8], max_bytes: u64) -> bool {
+    let n: u64 = raw.len()
+    if n == 0u64 || n > max_bytes { return false }
+    if !std.bytes.is_valid_utf8(raw) { return false }
+    for i in 0u64..n {
+        let b: u8 = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 { return false }
+    }
+    true
+}
+
+/// Parses a `.ClientCommand` string (without leading `/`).
+/// Returns `.None` for commands not owned by Synapse so they pass straight through.
+pub fn parse_command(raw: str) -> Option<UserCmd> {
+    let s: str = raw.trim()
+    let rest: str = if s == "synapse" || s == "syn" || s == "ai" {
+        return .Some(.Usage)
+    } else if s.starts_with("synapse ") {
+        s[8u64..].trim()
+    } else if s.starts_with("syn ") {
+        s[4u64..].trim()
+    } else if s.starts_with("ai ") {
+        s[3u64..].trim()
+    } else {
+        return .None
+    }
+    if rest.len() == 0u64 || rest == "help" { return .Some(.Usage) }
+    if rest == "cancel" || rest == "stop" { return .Some(.Cancel) }
+    if rest == "status" { return .Some(.Status) }
+    .Some(.Prompt { text: rest })
+}
+
+/// Formats a prompt event line for `marrow.Core.log`.
+pub fn format_prompt_log(seq: u64, text: str) -> Option<str> {
+    if !is_safe_line(text, PROMPT_MAX_BYTES) { return .None }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 36u64)
+    b.push_str(SYN_TAG)
+    b.push_str("\tPROMPT\t")
+    b.push_u64(seq)
+    b.push_byte('\t')
+    b.push_str(text)
+    try { .Some(b.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Formats a cancel event line for `marrow.Core.log`.
+pub fn format_cancel_log(seq: u64) -> str {
+    "SYN1\tCANCEL\t${seq}"
+}
+
+priv fn parse_u64_strict(raw: [u8]) -> Option<u64> {
+    if raw.len() == 0u64 || raw.len() > 20u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let c: u8 = raw[i]
+        if c < '0' || c > '9' { return .None }
+        let d: u64 = (c - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_remote_kind(raw: [u8]) -> Option<RemoteKind> {
+    if std.bytes.eq(raw, "WORKING") { .Some(.Working) }
+    else if std.bytes.eq(raw, "RELOADING") { .Some(.Reloading) }
+    else if std.bytes.eq(raw, "REPLY") { .Some(.Reply) }
+    else if std.bytes.eq(raw, "ERROR") { .Some(.Error) }
+    else if std.bytes.eq(raw, "CANCELLED") { .Some(.Cancelled) }
+    else { .None }
+}
+
+priv fn trim_trailing_newline(raw: [u8]) -> [u8] {
+    let end: u64 = raw.len()
+    while end > 0u64 && (raw[end - 1u64] == '\n' || raw[end - 1u64] == '\r') {
+        end -= 1u64
+    }
+    raw[0u64..end]
+}
+
+priv fn find_tab(raw: [u8], from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < raw.len() {
+        if raw[i] == '\t' { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses one companion status frame from raw `status.tsv` bytes.
+/// Returns `.None` on empty, malformed, oversized, or unsafe input.
+pub fn parse_status_tsv(raw_in: [u8]) -> Option<RemoteStatus> {
+    let raw: [u8] = trim_trailing_newline(raw_in)
+    if raw.len() == 0u64 || raw.len() > STATUS_BUF_BYTES { return .None }
+    let .Some(t1) = find_tab(raw, 0u64) else { return .None }
+    if !std.bytes.eq(raw[0u64..t1], SYN_TAG) { return .None }
+    let .Some(t2) = find_tab(raw, t1 + 1u64) else { return .None }
+    let .Some(seq) = parse_u64_strict(raw[t1 + 1u64..t2]) else { return .None }
+    if seq == 0u64 { return .None }
+    let .Some(t3) = find_tab(raw, t2 + 1u64) else { return .None }
+    let .Some(kind) = parse_remote_kind(raw[t2 + 1u64..t3]) else { return .None }
+    let msg_bytes: [u8] = raw[t3 + 1u64..]
+    if !is_safe_line(msg_bytes, MSG_MAX_BYTES) { return .None }
+    let text: str = try { std.text.from_utf8_slice(msg_bytes)? } catch { std.Malformed { .. } => return .None }
+    .Some(RemoteStatus { seq, kind, text })
+}

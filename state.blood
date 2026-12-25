@@ -1,0 +1,228 @@
+/// Explicit state machine for the Synapse in-game bridge.
+///
+/// Illegal combinations (such as "working with no prompt" or "reloading while idle")
+/// are unrepresentable in `BridgeState`.
+namespace synapse
+
+/// Ticks between `status.tsv` polls while idle (1 Hz at 20 TPS).
+pub const POLL_IDLE_TICKS: u32 = 20u32
+
+/// Ticks between `status.tsv` polls while a prompt is in flight (5 Hz at 20 TPS).
+pub const POLL_ACTIVE_TICKS: u32 = 4u32
+
+/// Current lifecycle state of the local bridge.
+@derive(Copy, Eq)
+pub enum BridgeState {
+    /// No request in flight.
+    Idle,
+    /// Prompt logged, waiting for the companion to pick it up.
+    Pending { seq: u64 },
+    /// Companion/agent is working on request `seq`.
+    Working { seq: u64 },
+    /// Companion is hot-reloading changes for request `seq`.
+    Reloading { seq: u64 },
+}
+
+/// Inputs accepted by the pure state transition function.
+pub enum BridgeEvent {
+    /// Player submitted a validated prompt.
+    Prompt { text: str }
+    /// Player requested cancellation of the active request.
+    Cancel
+    /// Player asked for current bridge status.
+    Status
+    /// Player asked for usage help.
+    Usage
+    /// Companion delivered a validated `status.tsv` update.
+    Remote { status: RemoteStatus }
+}
+
+/// Output effects produced by one `Bridge.step` transition.
+pub struct StepEffects {
+    /// Structured `SYN1` line to emit via `marrow.Core.log`, or `""`.
+    pub log_line: str
+    /// Local system chat message (`CLIENT_MSG_SYSTEM`), or `""`.
+    pub chat_msg: str
+    /// Local actionbar status (`CLIENT_MSG_ACTIONBAR`), or `""`.
+    pub actionbar_msg: str
+}
+
+/// Complete client state for the Synapse mod (fixed scratch buffer, zero idle allocations).
+pub struct Bridge {
+    /// Current bridge state.
+    pub state: BridgeState
+    /// Last prompt sequence emitted by the mod.
+    pub next_seq: u64
+    /// Highest companion status sequence already applied.
+    pub seen_seq: u64
+    /// Ticks remaining before the next `status.tsv` read.
+    pub poll_countdown: u32
+    /// Reusable fixed buffer for `marrow.Files.read("status.tsv")`.
+    pub buf: [u8; 1024]
+    /// Byte length of the last successfully processed `status.tsv` payload.
+    pub last_len: u64
+    /// Copy of the last raw `status.tsv` bytes for zero-alloc change detection.
+    pub last_raw: [u8; 1024]
+}
+
+/// Creates a fresh idle bridge ready to handle commands.
+pub fn Bridge.new() -> Bridge {
+    Bridge {
+        state: .Idle,
+        next_seq: 1u64,
+        seen_seq: 0u64,
+        poll_countdown: 0u32,
+        buf: [0u8; 1024],
+        last_len: 0u64,
+        last_raw: [0u8; 1024],
+    }
+}
+
+priv fn no_effects() -> StepEffects {
+    StepEffects { log_line: "", chat_msg: "", actionbar_msg: "" }
+}
+
+/// Short human label for `state`.
+pub fn state_label(state: BridgeState) -> str {
+    match state {
+        .Idle => "idle",
+        .Pending { .. } => "pending",
+        .Working { .. } => "working",
+        .Reloading { .. } => "reloading",
+    }
+}
+
+/// Polling interval in ticks appropriate for `state`.
+@budget(max_heap_allocs: 0)
+pub fn poll_interval(state: BridgeState) -> u32 {
+    match state {
+        .Idle => POLL_IDLE_TICKS,
+        .Pending { .. } | .Working { .. } | .Reloading { .. } => POLL_ACTIVE_TICKS,
+    }
+}
+
+/// Pure state transition function: updates `b` and returns side effects to execute.
+pub fn Bridge.step(mut b: Bridge, ev: BridgeEvent) -> StepEffects {
+    match ev {
+        .Usage => StepEffects {
+            log_line: "",
+            chat_msg: "§7[synapse] §f/synapse <prompt> §8| §f/synapse status §8| §f/synapse cancel",
+            actionbar_msg: "",
+        },
+        .Status => {
+            let label: str = state_label(b.state)
+            let msg: str = match b.state {
+                .Idle => "§7[synapse] §fidle",
+                .Pending { seq } => "§7[synapse] §e${label} §8(#${seq})",
+                .Working { seq } => "§7[synapse] §e${label} §8(#${seq})",
+                .Reloading { seq } => "§7[synapse] §b${label} §8(#${seq})",
+            }
+            StepEffects { log_line: "", chat_msg: msg, actionbar_msg: "" }
+        },
+        .Prompt { text } => {
+            let .Some(line) = format_prompt_log(b.next_seq, text) else {
+                return StepEffects {
+                    log_line: "",
+                    chat_msg: "§c[synapse] prompt rejected (max 256 UTF-8 bytes, single line)",
+                    actionbar_msg: "",
+                }
+            }
+            let seq: u64 = b.next_seq
+            b.next_seq += 1u64
+            b.state = .Pending { seq }
+            b.poll_countdown = 1u32
+            StepEffects {
+                log_line: line,
+                chat_msg: "",
+                actionbar_msg: "§e[synapse] sent #${seq}",
+            }
+        },
+        .Cancel => match b.state {
+            .Idle => StepEffects {
+                log_line: "",
+                chat_msg: "§7[synapse] nothing active",
+                actionbar_msg: "",
+            },
+            .Pending { seq } | .Working { seq } | .Reloading { seq } => {
+                b.state = .Idle
+                b.poll_countdown = POLL_IDLE_TICKS
+                StepEffects {
+                    log_line: format_cancel_log(seq),
+                    chat_msg: "",
+                    actionbar_msg: "§7[synapse] cancelled #${seq}",
+                }
+            },
+        },
+        .Remote { status } => {
+            if status.seq <= b.seen_seq { return no_effects() }
+            b.seen_seq = status.seq
+            match status.kind {
+                .Working => {
+                    b.state = .Working { seq: status.seq }
+                    b.poll_countdown = POLL_ACTIVE_TICKS
+                    StepEffects {
+                        log_line: "",
+                        chat_msg: "",
+                        actionbar_msg: "§e[synapse] ${status.text}",
+                    }
+                },
+                .Reloading => {
+                    b.state = .Reloading { seq: status.seq }
+                    b.poll_countdown = POLL_ACTIVE_TICKS
+                    StepEffects {
+                        log_line: "",
+                        chat_msg: "",
+                        actionbar_msg: "§b[synapse] ${status.text}",
+                    }
+                },
+                .Reply => {
+                    b.state = .Idle
+                    b.poll_countdown = POLL_IDLE_TICKS
+                    StepEffects {
+                        log_line: "",
+                        chat_msg: "§a[synapse] §f${status.text}",
+                        actionbar_msg: "§a[synapse] ready",
+                    }
+                },
+                .Error => {
+                    b.state = .Idle
+                    b.poll_countdown = POLL_IDLE_TICKS
+                    StepEffects {
+                        log_line: "",
+                        chat_msg: "§c[synapse] ${status.text}",
+                        actionbar_msg: "§c[synapse] error",
+                    }
+                },
+                .Cancelled => {
+                    b.state = .Idle
+                    b.poll_countdown = POLL_IDLE_TICKS
+                    StepEffects {
+                        log_line: "",
+                        chat_msg: "",
+                        actionbar_msg: "§7[synapse] ${status.text}",
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Checks if `b.buf[0..n]` equals `b.last_raw[0..b.last_len]` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn raw_unchanged(b: Bridge, n: u64) -> bool {
+    if n != b.last_len { return false }
+    for i in 0u64..n {
+        if b.buf[i] != b.last_raw[i] { return false }
+    }
+    true
+}
+
+/// Snapshots `b.buf[0..n]` into `b.last_raw` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn remember_raw(mut b: Bridge, n: u64) {
+    let cap: u64 = if n > STATUS_BUF_BYTES { STATUS_BUF_BYTES } else { n }
+    for i in 0u64..cap {
+        b.last_raw[i] = b.buf[i]
+    }
+    b.last_len = cap
+}

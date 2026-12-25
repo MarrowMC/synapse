@@ -1,0 +1,147 @@
+namespace synapse
+
+// High-signal unit and `marrow.SimHost` tests for the Synapse vertical slice.
+
+test "command parsing owns /synapse, /syn, /ai and passes through everything else" {
+    assert parse_command("help") is .None
+    assert parse_command("gamemode creative") is .None
+    assert parse_command("synapsex foo") is .None
+    assert parse_command("synapse") is .Some(.Usage)
+    assert parse_command("syn") is .Some(.Usage)
+    assert parse_command("ai help") is .Some(.Usage)
+    assert parse_command("synapse status") is .Some(.Status)
+    assert parse_command("ai cancel") is .Some(.Cancel)
+    assert parse_command("syn stop") is .Some(.Cancel)
+    match parse_command("  synapse  fix jump arc  ") {
+        .Some(.Prompt { text }) => assert text == "fix jump arc",
+        _ => assert false,
+    }
+}
+
+test "SYN1 protocol rejects control chars, tabs, oversize, and malformed status frames" {
+    assert format_prompt_log(1u64, "make fog warmer") is .Some("SYN1\tPROMPT\t1\tmake fog warmer")
+    assert format_prompt_log(1u64, "") is .None
+    assert format_prompt_log(1u64, "bad\ttab") is .None
+    assert format_prompt_log(1u64, "bad\nline") is .None
+    let too_long: Vec<u8> = Vec.filled<u8>(PROMPT_MAX_BYTES + 1u64, 'a')
+    assert !is_safe_line(too_long.view_of(), PROMPT_MAX_BYTES)
+    assert format_cancel_log(7u64) == "SYN1\tCANCEL\t7"
+
+    let .Some(st) = parse_status_tsv("SYN1\t42\tRELOADING\tbuilding...\n") else {
+        assert false
+        return
+    }
+    assert st.seq == 42u64
+    assert st.kind == .Reloading
+    assert st.text == "building..."
+
+    assert parse_status_tsv("") is .None
+    assert parse_status_tsv("BAD\t1\tREPLY\thi") is .None
+    assert parse_status_tsv("SYN1\t0\tREPLY\thi") is .None
+    assert parse_status_tsv("SYN1\tabc\tREPLY\thi") is .None
+    assert parse_status_tsv("SYN1\t1\tUNKNOWN\thi") is .None
+    assert parse_status_tsv("SYN1\t1\tREPLY\t") is .None
+    assert parse_status_tsv("SYN1\t1\tREPLY\tbad\tmsg") is .None
+}
+
+test "state machine transitions, deduplicates by seq, and handles cancel" {
+    let b: Bridge = Bridge.new()
+    assert b.state == .Idle
+
+    let p1: StepEffects = b.step(.Prompt { text: "add beacon glow" })
+    assert p1.log_line == "SYN1\tPROMPT\t1\tadd beacon glow"
+    assert p1.actionbar_msg.contains("#1")
+    assert b.state == .Pending { seq: 1u64 }
+    assert poll_interval(b.state) == POLL_ACTIVE_TICKS
+
+    let w1: StepEffects = b.step(.Remote { status: RemoteStatus { seq: 10u64, kind: .Working, text: "editing..." } })
+    assert w1.actionbar_msg.contains("editing...")
+    assert b.state == .Working { seq: 10u64 }
+
+    // Stale/duplicate seq emits zero effects and leaves state untouched.
+    let dup: StepEffects = b.step(.Remote { status: RemoteStatus { seq: 10u64, kind: .Reply, text: "stale" } })
+    assert dup.chat_msg == "" && dup.actionbar_msg == "" && dup.log_line == ""
+    assert b.state == .Working { seq: 10u64 }
+
+    let r1: StepEffects = b.step(.Remote { status: RemoteStatus { seq: 11u64, kind: .Reply, text: "done in 2s" } })
+    assert r1.chat_msg.contains("done in 2s")
+    assert r1.actionbar_msg.contains("ready")
+    assert b.state == .Idle
+    assert poll_interval(b.state) == POLL_IDLE_TICKS
+
+    let c0: StepEffects = b.step(.Cancel)
+    assert c0.log_line == ""
+    assert c0.chat_msg.contains("nothing active")
+
+    let _: StepEffects = b.step(.Prompt { text: "second" })
+    let c1: StepEffects = b.step(.Cancel)
+    assert c1.log_line == "SYN1\tCANCEL\t2"
+    assert b.state == .Idle
+}
+
+test "SimHost end-to-end command intercept and status.tsv polling" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        // Non-synapse command passes straight through uncancelled.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.current_command_text = "say hello"
+            st.event_cancelled = false
+        })
+        on_client_command()
+        let passed: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| {
+            !st.event_cancelled && st.logs.len() == 0u64
+        })
+        assert passed
+
+        // /synapse prompt cancels server send, logs SYN1 line, and sets actionbar.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.current_command_text = "synapse tighten jump arc"
+            st.event_cancelled = false
+        })
+        on_client_command()
+        let sent_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| {
+            st.event_cancelled
+                && st.logs.len() == 1u64
+                && st.logs[0u64].1 == "SYN1\tPROMPT\t1\ttighten jump arc"
+                && st.local_messages.len() == 1u64
+                && st.local_messages[0u64].kind == marrow.CLIENT_MSG_ACTIONBAR
+        })
+        assert sent_ok
+
+        // Companion writes reply into config/synapse/status.tsv.
+        assert marrow.sim_put_file(s, STATUS_FILE, "SYN1\t1\tREPLY\tupdated jump arc\n", 100u64)
+        // First tick decrements countdown from 1 -> 0; second tick reads status.tsv.
+        on_client_tick()
+        on_client_tick()
+        let after_reply: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| {
+            assert st.local_messages.len() == 3u64
+            assert st.local_messages[1u64].kind == marrow.CLIENT_MSG_SYSTEM
+            assert st.local_messages[1u64].text.contains("updated jump arc")
+            assert st.local_messages[2u64].kind == marrow.CLIENT_MSG_ACTIONBAR
+            st.local_messages.len()
+        })
+
+        // Repeated idle ticks emit zero duplicate messages.
+        for _ in 0u32..40u32 { on_client_tick() }
+        let no_dup: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| {
+            st.local_messages.len() == after_reply
+        })
+        assert no_dup
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_unchanged_zero_alloc(b: Bridge, n: u64) -> bool {
+    raw_unchanged(b, n) && is_safe_line(b.buf[0u64..n], STATUS_BUF_BYTES) && poll_interval(b.state) > 0u32
+}
+
+test "hot-path change detection and line validator allocate zero heap bytes" {
+    let b: Bridge = Bridge.new()
+    let sample: str = "thinking about jump arc"
+    for i in 0u64..sample.len() {
+        b.buf[i] = sample.byte(i)
+    }
+    remember_raw(mut b, sample.len())
+    assert check_unchanged_zero_alloc(b, sample.len())
+}
