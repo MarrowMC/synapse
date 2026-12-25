@@ -1,94 +1,134 @@
 namespace synapsed
 
-// High-signal tests for local-first Hex STT codecs, WAV encoding, agent-agnostic dispatch, and SYN1 log parsing.
+test "a prompt runs to its answer, and the answer always arrives" {
+    let job: Job = .Idle
+    let asked: Step = job.step(.Prompt { text: "add glow" })
+    assert asked.act is .Ask { prompt: "add glow" }
+    assert job == .Working
 
-test "downsample_48_to_16 and energy VAD handle silence vs speech" {
-    let quiet: Vec<i16> = Vec.filled<i16>(480u64, 0i16)
-    assert !has_speech(quiet.view_of(), -45.0f32)
-    let loud: Vec<i16> = Vec.filled<i16>(480u64, 8000i16)
-    assert has_speech(loud.view_of(), -45.0f32)
+    // One job at a time: a second prompt is refused out loud, not swallowed.
+    let second: Step = job.step(.Prompt { text: "and fog" })
+    assert second.act is .Rest
+    assert second.chat.contains("busy")
+    assert job == .Working
 
-    let src: [i16; 9] = [300i16, 600i16, 900i16, -300i16, -600i16, -900i16, 100i16, 200i16, 300i16]
-    let dst: Vec<i16> = Vec.new<i16>()
-    downsample_48_to_16(src, mut dst)
-    assert dst.len() == 3u64
-    assert dst[0u64] == 600i16
-    assert dst[1u64] == -600i16
-    assert dst[2u64] == 200i16
+    let done: Step = job.step(.Ended { ok: true, text: "Added glow." })
+    assert done.chat.contains("Added glow.")
+    assert job == .Idle
 }
 
-test "encode_wav_mono_i16 produces valid 44-byte RIFF header and samples" {
-    let samples: [i16; 2] = [0x0102i16, -1i16]
-    let wav: std.bytes.Bytes = std.bytes.Bytes.new()
-    encode_wav_mono_i16(samples, STT_SAMPLE_RATE, mut wav)
-    let raw: [u8] = wav.view_of()
-    assert raw.len() == 48u64
-    assert std.bytes.eq(raw[0u64..4u64], "RIFF")
-    assert std.bytes.eq(raw[8u64..12u64], "WAVE")
-    assert std.bytes.eq(raw[12u64..16u64], "fmt ")
-    assert std.bytes.eq(raw[36u64..40u64], "data")
-    assert raw[40u64] == 4u8 && raw[41u64] == 0u8
-    assert raw[44u64] == 0x02u8 && raw[45u64] == 0x01u8
-    assert raw[46u64] == 0xFFu8 && raw[47u64] == 0xFFu8
+test "speech becomes a prompt, silence and taps do not" {
+    let job: Job = .Idle
+    assert job.step(.Spoke { ms: 120u64 }).act is .Rest
+    assert job == .Idle
+
+    assert job.step(.Spoke { ms: 900u64 }).act is .Hear
+    assert job == .Hearing
+    assert job.step(.Ended { ok: true, text: "" }).act is .Rest
+    assert job == .Idle
+
+    let _: Step = job.step(.Spoke { ms: 900u64 })
+    let heard: Step = job.step(.Ended { ok: true, text: "make it rain" })
+    assert heard.act is .Ask { prompt: "make it rain" }
+    assert heard.chat.contains("make it rain")
+    assert job == .Working
 }
 
-test "Hex ready line rejects non-loopback URLs, wrong apiVersion, and bad tokens" {
-    let ok: str = "{\"type\":\"ready\",\"url\":\"http://127.0.0.1:49731\",\"token\":\"hex_abc123\",\"apiVersion\":\"2\",\"pid\":42}"
-    let .Some(ep) = parse_hex_ready_line(ok) else {
-        assert false
-        return
-    }
-    assert ep.port == 49731u16
-    assert ep.token == "hex_abc123"
+test "cancel kills what runs, and a failure frees the next prompt" {
+    let job: Job = .Idle
+    assert job.step(.Cancel).act is .Rest
+    let _: Step = job.step(.Prompt { text: "x" })
+    assert job.step(.Cancel).act is .Kill
+    assert job == .Idle
 
-    assert parse_hex_ready_line("{\"type\":\"ready\",\"url\":\"http://evil.example:49731\",\"token\":\"hex_a\",\"apiVersion\":\"2\"}") is .None
-    assert parse_hex_ready_line("{\"type\":\"ready\",\"url\":\"http://127.0.0.1:49731\",\"token\":\"hex_a\",\"apiVersion\":\"1\"}") is .None
-    assert parse_hex_ready_line("{\"type\":\"ready\",\"url\":\"http://127.0.0.1:49731\",\"token\":\"bad space\",\"apiVersion\":\"2\"}") is .None
-
-    assert parse_hex_transcript("{\"transcript\":\"  tighten jump arc  \",\"durationMs\":900}") is .Some("tighten jump arc")
-    assert parse_opencode_transcript("{\"data\":{\"text\":\"fix water fog\"}}") is .Some("fix water fog")
-    assert build_hex_transcribe_path("parakeet-tdt_ctc-110m", "en") == "/transcriptions?model=parakeet-tdt_ctc-110m&language=en"
+    let _: Step = job.step(.Spoke { ms: 900u64 })
+    assert job.step(.Ended { ok: false, text: "'hex' is not installed or not on PATH" }).chat.contains("hex")
+    assert job == .Idle
 }
 
-test "agent-agnostic adapter builds shell-free commands and safe queue JSON" {
-    let prompt: str = "fix $(rm -rf /) \"quotes\""
-    let .Ok { value: c_kind } = parse_agent_kind("claude") else { assert false; return }
-    let .Some(c_cmd) = build_agent_command(c_kind, prompt, "/mod") else { assert false; return }
-    assert c_cmd.program == "claude"
-    assert c_cmd.args.len() == 4u64 && c_cmd.args[1u64] == prompt
+test "events page forward and survive bad input" {
+    let out: Vec<Sent> = Vec.new<Sent>()
+    let next: u64 = 3u64
+    let page: str = "{\"next_seq\":9,\"dropped\":0,\"entries\":[{\"seq\":3,\"mod_id\":\"synapse\",\"tag\":1,\"ts_ns\":5,\"len\":8,\"data_b64\":\"YWRkIGdsb3c=\"},{\"seq\":8,\"mod_id\":\"synapse\",\"tag\":4,\"ts_ns\":6,\"len\":0,\"data_b64\":\"\"}]}"
+    assert parse_events(page, mut out, mut next)
+    assert next == 9u64
+    assert out.len() == 2u64
+    assert out[0u64].tag == TAG_PROMPT && std.bytes.eq(out[0u64].data.view_of(), "add glow")
+    assert out[1u64].tag == TAG_VOICE && out[1u64].data.len() == 0u64
 
-    let .Ok { value: x_kind } = parse_agent_kind("codex") else { assert false; return }
-    let .Some(x_cmd) = build_agent_command(x_kind, prompt, "/mod") else { assert false; return }
-    assert x_cmd.program == "codex" && x_cmd.args[0u64] == "exec" && x_cmd.args[1u64] == prompt
-
-    let .Ok { value: o_kind } = parse_agent_kind("opencode") else { assert false; return }
-    let .Some(o_cmd) = build_agent_command(o_kind, prompt, "/mod") else { assert false; return }
-    assert o_cmd.program == "opencode" && o_cmd.args[0u64] == "run" && o_cmd.args[1u64] == prompt
-
-    let .Ok { value: q_kind } = parse_agent_kind("queue") else { assert false; return }
-    assert build_agent_command(q_kind, prompt, "/mod") is .None
-    assert format_inbox_json(3u64, "hi \"world\"").contains("\"prompt\":\"hi \\\"world\\\"\"")
-
-    let .Ok { value: cust } = parse_agent_kind("cmd:my-agent --prompt {prompt} --fast") else { assert false; return }
-    let .Some(cust_cmd) = build_agent_command(cust, "hello", ".") else { assert false; return }
-    assert cust_cmd.program == "my-agent" && cust_cmd.args[1u64] == "hello" && cust_cmd.args[2u64] == "--fast"
-    assert parse_agent_kind("bogus") is .Err
+    assert !parse_events("{\"error\":\"unauthorized\"}", mut out, mut next)
+    assert next == 9u64
 }
 
-test "summarize_reply strips ANSI and control bytes and SYN1 log parser advances seq" {
-    assert summarize_reply("\x1b[32mDone\x1b[0m\n  in\t2s!") == "Done in 2s!"
-    let logs: str = "{\"next_seq\":15,\"entries\":[{\"seq\":10,\"mod_id\":\"other\",\"msg\":\"SYN1\\tPROMPT\\t1\\tignore\"},{\"seq\":11,\"mod_id\":\"synapse\",\"msg\":\"SYN1\\tPROMPT\\t1\\tadd glow\"},{\"seq\":12,\"mod_id\":\"synapse\",\"msg\":\"SYN1\\tCANCEL\\t1\"}]}"
-    let next_seq: u64 = 0u64
-    let evs: Vec<SynEvent> = extract_syn1_events(logs, mut next_seq)
-    assert next_seq == 15u64
-    assert evs.len() == 2u64
-    match evs[0u64] {
-        .Prompt { seq, text } => assert seq == 1u64 && text == "add glow",
-        _ => assert false,
-    }
-    match evs[1u64] {
-        .Cancel { seq } => assert seq == 1u64,
-        _ => assert false,
-    }
-    assert format_status_tsv(1u64, "REPLY", "ok\nline") == "SYN1\t1\tREPLY\tok line\n"
+test "control.json must name a port and a token that fits a header" {
+    let .Some(g) = parse_control("{\"port\":51234,\"token\":\"abc123\"}") else { assert false; return }
+    assert g.port == 51234u16 && g.token == "abc123"
+    assert parse_control("{\"port\":0,\"token\":\"abc\"}") is .None
+    assert parse_control("{\"port\":51234,\"token\":\"a\\r\\nX: y\"}") is .None
+    assert parse_control("{\"port\":51") is .None
+}
+
+test "replies fit one chat line and cannot forge formatting" {
+    assert tidy("\x1b[32mDone\x1b[0m\n\n  in\t2s ", 900u64) == "Done in 2s"
+    assert tidy("\x1b]8;;http://x\x07link", 900u64) == "link"
+    assert tidy("a §cred", 900u64) == "a cred"
+    // Three bytes each: the cut lands between characters.
+    assert tidy("日本語日本語", 10u64) == "日本語..."
+    assert message_body("say \"hi\" \\o/", "system") == "{\"type\":\"local_msg\",\"kind\":\"system\",\"text\":\"say \\\"hi\\\" \\\\o/\"}"
+}
+
+priv fn line(agent: Agent, again: bool) -> str {
+    let argv: Vec<str> = agent.argv(again)
+    let all: str = argv[0u64].clone()
+    for i in 1u64..argv.len() { all = "${all} ${argv[i]}" }
+    all
+}
+
+test "a follow-up goes on with the last conversation" {
+    assert line(.Claude, true) == "claude -p --output-format text --permission-mode acceptEdits --continue"
+    assert line(.Codex, false) == "codex exec --skip-git-repo-check --sandbox workspace-write -"
+    assert line(.Codex, true) == "codex exec --skip-git-repo-check --sandbox workspace-write resume --last -"
+}
+
+test "a batch file goes through cmd.exe, with nothing it could expand" {
+    let .Ok { value: plain } = command_for("C:\\bin\\claude.exe", ["claude", "-p"]) else { assert false; return }
+    assert plain.program == "C:\\bin\\claude.exe" && plain.raw_win_args is .None
+
+    let .Ok { value: batch } = command_for("C:\\my npm\\codex.cmd", ["codex", "exec", "a & b"]) else { assert false; return }
+    assert batch.program == "cmd.exe"
+    assert batch.raw_win_args == .Some("/d /s /c \"\"C:\\my npm\\codex.cmd\" \"exec\" \"a & b\"\"")
+    assert command_for("codex.cmd", ["codex", "%PATH%"]) is .Err
+    assert command_for("codex.cmd", ["codex", "\" & calc"]) is .Err
+}
+
+test "options need exactly one route" {
+    let .Ok { value: o } = parse_options(["--mod-dir", "my mod", "--dev", "--", "aider", "--yes"]) else { assert false; return }
+    assert o.mod_dir == "my mod" && o.dev && o.stt == "hex"
+    let .Run { agent } = o.route else { assert false; return }
+    assert agent.argv(true).len() == 2u64
+
+    assert parse_options(["--mod-dir", "."]) is .Err
+    assert parse_options(["--agent", "claude", "--next"]) is .Err
+    assert parse_options(["--agent"]) is .Err
+    assert parse_options(["--agent", "bogus"]) is .Err
+}
+
+test "marrow dev lines become short notes" {
+    assert dev_line("{\"event\":\"watching\",\"dir\":\"x\"}") is .None
+    let .Some((_, bar)) = dev_line("{\"ok\":true,\"event\":\"reload\",\"reloaded\":true,\"mods\":[\"m\"],\"ms\":812.5,\"detail\":\"\"}") else { assert false; return }
+    assert bar.contains("reloaded")
+    let .Some((chat, _)) = dev_line("{\"ok\":false,\"event\":\"build\",\"ms\":3.1,\"error\":\"lib.blood:4:\\n  no such name\"}") else { assert false; return }
+    assert chat.contains("build failed: lib.blood:4: no such name")
+}
+
+test "wav header states the real length and rate" {
+    let sound: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let file: Vec<u8> = wav(sound)
+    assert file.len() == 48u64
+    assert std.bytes.eq(file.view_of()[0u64..4u64], "RIFF") && file[4u64] == 40u8
+    // 48000 samples and 96000 bytes a second, little-endian.
+    let rates: [u8; 8] = [0x80u8, 0xBBu8, 0u8, 0u8, 0u8, 0x77u8, 1u8, 0u8]
+    assert std.bytes.eq(file.view_of()[24u64..32u64], rates)
+    assert std.bytes.eq(file.view_of()[36u64..40u64], "data") && file[40u64] == 4u8
+    assert file[47u64] == 4u8
 }

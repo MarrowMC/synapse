@@ -1,147 +1,143 @@
 namespace synapse
 
-// High-signal unit and `marrow.SimHost` tests for the Synapse vertical slice.
+priv fn type_command(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, text: str) needs { marrow.Core, marrow.Ui } {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.current_command_text = text.clone()
+        st.event_cancelled = false
+    })
+    on_client_command()
+}
 
-test "command parsing owns /synapse, /syn, /ai and passes through everything else" {
-    assert parse_command("help") is .None
+priv fn cancelled(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| { st.event_cancelled })
+}
+
+priv fn last_message(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> str {
+    std.sync.Shared.with_mutex<marrow.SimState, str>(s, |mut st: marrow.SimState| {
+        let n: u64 = st.local_messages.len()
+        if n == 0u64 { "" } else { st.local_messages[n - 1u64].text.clone() }
+    })
+}
+
+test "commands belong to synapse only when the whole word matches" {
     assert parse_command("gamemode creative") is .None
     assert parse_command("synapsex foo") is .None
+    assert parse_command("aim") is .None
     assert parse_command("synapse") is .Some(.Usage)
-    assert parse_command("syn") is .Some(.Usage)
     assert parse_command("ai help") is .Some(.Usage)
-    assert parse_command("synapse status") is .Some(.Status)
-    assert parse_command("ai cancel") is .Some(.Cancel)
-    assert parse_command("syn stop") is .Some(.Cancel)
-    match parse_command("  synapse  fix jump arc  ") {
-        .Some(.Prompt { text }) => assert text == "fix jump arc",
+    assert parse_command("syn status") is .Some(.Status)
+    assert parse_command("ai stop") is .Some(.Cancel)
+    match parse_command("  synapse  cancel the gravity  ") {
+        .Some(.Prompt { text }) => assert text == "cancel the gravity",
         _ => assert false,
     }
 }
 
-test "SYN1 protocol rejects control chars, tabs, oversize, and malformed status frames" {
-    assert format_prompt_log(1u64, "make fog warmer") is .Some("SYN1\tPROMPT\t1\tmake fog warmer")
-    assert format_prompt_log(1u64, "") is .None
-    assert format_prompt_log(1u64, "bad\ttab") is .None
-    assert format_prompt_log(1u64, "bad\nline") is .None
-    let too_long: Vec<u8> = Vec.filled<u8>(PROMPT_MAX_BYTES + 1u64, 'a')
-    assert !is_safe_line(too_long.view_of(), PROMPT_MAX_BYTES)
-    assert format_cancel_log(7u64) == "SYN1\tCANCEL\t7"
-
-    let .Some(st) = parse_status_tsv("SYN1\t42\tRELOADING\tbuilding...\n") else {
-        assert false
-        return
-    }
-    assert st.seq == 42u64
-    assert st.kind == .Reloading
-    assert st.text == "building..."
-
-    assert parse_status_tsv("") is .None
-    assert parse_status_tsv("BAD\t1\tREPLY\thi") is .None
-    assert parse_status_tsv("SYN1\t0\tREPLY\thi") is .None
-    assert parse_status_tsv("SYN1\tabc\tREPLY\thi") is .None
-    assert parse_status_tsv("SYN1\t1\tUNKNOWN\thi") is .None
-    assert parse_status_tsv("SYN1\t1\tREPLY\t") is .None
-    assert parse_status_tsv("SYN1\t1\tREPLY\tbad\tmsg") is .None
-}
-
-test "state machine transitions, deduplicates by seq, and handles cancel" {
-    let b: Bridge = Bridge.new()
-    assert b.state == .Idle
-
-    let p1: StepEffects = b.step(.Prompt { text: "add beacon glow" })
-    assert p1.log_line == "SYN1\tPROMPT\t1\tadd beacon glow"
-    assert p1.actionbar_msg.contains("#1")
-    assert b.state == .Pending { seq: 1u64 }
-    assert poll_interval(b.state) == POLL_ACTIVE_TICKS
-
-    let w1: StepEffects = b.step(.Remote { status: RemoteStatus { seq: 10u64, kind: .Working, text: "editing..." } })
-    assert w1.actionbar_msg.contains("editing...")
-    assert b.state == .Working { seq: 10u64 }
-
-    // Stale/duplicate seq emits zero effects and leaves state untouched.
-    let dup: StepEffects = b.step(.Remote { status: RemoteStatus { seq: 10u64, kind: .Reply, text: "stale" } })
-    assert dup.chat_msg == "" && dup.actionbar_msg == "" && dup.log_line == ""
-    assert b.state == .Working { seq: 10u64 }
-
-    let r1: StepEffects = b.step(.Remote { status: RemoteStatus { seq: 11u64, kind: .Reply, text: "done in 2s" } })
-    assert r1.chat_msg.contains("done in 2s")
-    assert r1.actionbar_msg.contains("ready")
-    assert b.state == .Idle
-    assert poll_interval(b.state) == POLL_IDLE_TICKS
-
-    let c0: StepEffects = b.step(.Cancel)
-    assert c0.log_line == ""
-    assert c0.chat_msg.contains("nothing active")
-
-    let _: StepEffects = b.step(.Prompt { text: "second" })
-    let c1: StepEffects = b.step(.Cancel)
-    assert c1.log_line == "SYN1\tCANCEL\t2"
-    assert b.state == .Idle
-}
-
-test "SimHost end-to-end command intercept and status.tsv polling" {
+test "typed prompts reach the companion and never the server" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
+    marrow.sim_set_agent_active(s, true)
     provide { marrow.SimHost(s) } {
-        // Non-synapse command passes straight through uncancelled.
-        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
-            st.current_command_text = "say hello"
-            st.event_cancelled = false
-        })
-        on_client_command()
-        let passed: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| {
-            !st.event_cancelled && st.logs.len() == 0u64
-        })
-        assert passed
+        type_command(s, "say hello")
+        assert !cancelled(s)
+        assert marrow.sim_take_dev_events(s).len() == 0u64
 
-        // /synapse prompt cancels server send, logs SYN1 line, and sets actionbar.
-        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
-            st.current_command_text = "synapse tighten jump arc"
-            st.event_cancelled = false
-        })
-        on_client_command()
-        let sent_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| {
-            st.event_cancelled
-                && st.logs.len() == 1u64
-                && st.logs[0u64].1 == "SYN1\tPROMPT\t1\ttighten jump arc"
-                && st.local_messages.len() == 1u64
-                && st.local_messages[0u64].kind == marrow.CLIENT_MSG_ACTIONBAR
-        })
-        assert sent_ok
+        type_command(s, "ai make the fog warmer")
+        assert cancelled(s)
+        let sent: Vec<marrow.SimDevEvent> = marrow.sim_take_dev_events(s)
+        assert sent.len() == 1u64
+        assert sent[0u64].tag == TAG_PROMPT
+        assert std.bytes.eq(sent[0u64].payload.view_of(), "make the fog warmer")
 
-        // Companion writes reply into config/synapse/status.tsv.
-        assert marrow.sim_put_file(s, STATUS_FILE, "SYN1\t1\tREPLY\tupdated jump arc\n", 100u64)
-        // First tick decrements countdown from 1 -> 0; second tick reads status.tsv.
-        on_client_tick()
-        on_client_tick()
-        let after_reply: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| {
-            assert st.local_messages.len() == 3u64
-            assert st.local_messages[1u64].kind == marrow.CLIENT_MSG_SYSTEM
-            assert st.local_messages[1u64].text.contains("updated jump arc")
-            assert st.local_messages[2u64].kind == marrow.CLIENT_MSG_ACTIONBAR
-            st.local_messages.len()
-        })
-
-        // Repeated idle ticks emit zero duplicate messages.
-        for _ in 0u32..40u32 { on_client_tick() }
-        let no_dup: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| {
-            st.local_messages.len() == after_reply
-        })
-        assert no_dup
+        // Without the control server the player hears why nothing happens, and the server still sees nothing.
+        marrow.sim_set_agent_active(s, false)
+        type_command(s, "ai make the fog warmer")
+        assert cancelled(s)
+        assert last_message(s).contains("marrow.agent")
     }
+}
+
+test "push-to-talk only records a live microphone and waits after a failure" {
+    let t: Talk = .Idle
+    assert t.step(true, marrow.MIC_CLOSED) == .Open
+    assert t.step(true, marrow.MIC_OPENING) == .Rest
+    assert t.step(false, marrow.MIC_OPENING) == .Drop
+    assert t == .Idle
+
+    assert t.step(true, marrow.MIC_CLOSED) == .Open
+    assert t.step(true, marrow.MIC_FAILED) == .Fail
+    assert t.step(true, marrow.MIC_CLOSED) == .Rest
+    assert t.step(false, marrow.MIC_CLOSED) == .Rest
+    assert t == .Idle
+
+    // Unplugged mid-sentence: what was said still goes out, once.
+    assert t.step(true, marrow.MIC_CLOSED) == .Open
+    assert t.step(true, marrow.MIC_LIVE) == .Start
+    assert t.step(true, marrow.MIC_LIVE) == .Send
+    assert t.step(true, marrow.MIC_FAILED) == .Finish
+    assert t.step(true, marrow.MIC_CLOSED) == .Rest
+    assert t == .Refused
+}
+
+test "held speech arrives whole and in order" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_agent_active(s, true)
+    // More than one chunk, with both signs, so a dropped tail or a wrong byte order shows.
+    let said: Vec<i16> = Vec.with_capacity<i16>(12000u64)
+    for i in 0u64..12000u64 { said.push((i % 2000u64).to_i16() - 1000i16) }
+
+    marrow.sim_set_key(s, TALK_KEY, true)
+    provide { marrow.SimHost(s) } {
+        for _ in 0u32..3u32 { on_client_tick() }
+        marrow.sim_mic_push_pcm(s, said.view_of()[0u64..6000u64])
+        on_client_tick()
+    }
+    // The last words are still in the microphone when the key comes up.
+    marrow.sim_mic_push_pcm(s, said.view_of()[6000u64..])
+    marrow.sim_set_key(s, TALK_KEY, false)
+    provide { marrow.SimHost(s) } {
+        on_client_tick()
+        on_client_tick()
+        assert marrow.Mic.mic_state() == marrow.MIC_CLOSED
+        on_shutdown()
+    }
+
+    let events: Vec<marrow.SimDevEvent> = marrow.sim_take_dev_events(s)
+    assert events[0u64].tag == TAG_VOICE && events[0u64].payload.len() == 0u64
+    assert events[events.len() - 1u64].tag == TAG_VOICE_END
+    let at: u64 = 0u64
+    for e in 1u64..events.len() - 1u64 {
+        assert events[e].tag == TAG_VOICE
+        for b in 0u64..events[e].payload.len() / 2u64 {
+            let v: u16 = events[e].payload[b * 2u64].to_u16() | (events[e].payload[b * 2u64 + 1u64].to_u16() << 8u16)
+            assert marrow.pcm_u16_to_i16(v) == said[at]
+            at += 1u64
+        }
+    }
+    assert at == 12000u64
+}
+
+test "typing the talk key into a screen does not open the microphone" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_agent_active(s, true)
+    marrow.sim_set_gui_screen(s, true, 1u32)
+    marrow.sim_set_key(s, TALK_KEY, true)
+    provide { marrow.SimHost(s) } {
+        for _ in 0u32..3u32 { on_client_tick() }
+        assert marrow.Mic.mic_state() == marrow.MIC_CLOSED
+        on_shutdown()
+    }
+    assert marrow.sim_take_dev_events(s).len() == 0u64
 }
 
 @budget(max_heap_allocs: 0)
-priv fn check_unchanged_zero_alloc(b: Bridge, n: u64) -> bool {
-    raw_unchanged(b, n) && is_safe_line(b.buf[0u64..n], STATUS_BUF_BYTES) && poll_interval(b.state) > 0u32
-}
+priv fn quiet_tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Ui } { m.tick() }
 
-test "hot-path change detection and line validator allocate zero heap bytes" {
-    let b: Bridge = Bridge.new()
-    let sample: str = "thinking about jump arc"
-    for i in 0u64..sample.len() {
-        b.buf[i] = sample.byte(i)
-    }
-    remember_raw(mut b, sample.len())
-    assert check_unchanged_zero_alloc(b, sample.len())
+test "a tick with the key up allocates nothing" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let m: Synapse = Synapse.new()
+    provide { marrow.SimHost(s) } { quiet_tick(mut m) }
 }

@@ -1,58 +1,68 @@
 # Synapse
 
-Tiny, zero-bloat in-game bridge for working with **any** coding agent in real time while playing a [Marrow](https://github.com/MarrowMC/marrow) mod on Minecraft `26.4.1`, with **local-first on-device voice transcription**.
+Talk to your coding agent from inside Minecraft. Type `/ai make the fog warmer`, or hold `R` and say it. The agent edits your [Marrow](https://github.com/MarrowMC/marrow) mod, the mod reloads, and the answer appears in chat. You never leave the world.
 
-## Design
+It is two small parts:
 
-- **Zero frame-time impact:** All network I/O, agent CLI/queue calls, and speech-to-text run out-of-process in `synapsed`. The in-game mod is client-only (`side: .Client`), requests only `[.Input, .Hud, .Files]`, builds to **`136 KiB` release `.dll`**, and allocates zero heap bytes on idle or unchanged ticks.
-- **Agent-agnostic:** Works with Claude Code (`--agent claude`), Codex (`--agent codex`), OpenCode (`--agent opencode`), Cursor / MCP agents (`--agent queue`), or any custom CLI (`--agent cmd:<prog> [args...]`). Prompts are passed directly as argv items, never through a shell.
-- **Local-first voice STT:** Reuses [Hex](https://github.com/anomalyco/hex) (MIT) API v2 (`POST /transcriptions` over authenticated loopback `127.0.0.1`) so audio stays on-device with zero cloud dependency. OpenCode's `POST /api/experimental/generate/transcription` is an optional secondary backend (`--stt opencode`).
-- **Reuses existing Marrow plumbing:** `.ClientCommand`, `marrow.Ui.add_client_message`, `marrow.Core.log`, `marrow.Files`, `marrow dev --json`, and `marrow mcp`.
+- **The mod** (119 KiB) passes on what you type or say. With the key up, a tick is one key check and no allocation.
+- **`synapsed`** (652 KiB) runs beside the game, starts your agent and sends its answer back. Nothing slow happens inside the game.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the verified Hex API v2 contract, `SYN1` protocol, and upstream Marrow issues.
+## Set up
 
-## In-Game Commands (strictly local)
+You need Minecraft `26.4.1` with Marrow `0.3.8` or newer, and Blood `0.0.22`.
 
-| Command | Effect |
+```sh
+marrow fuse . -o synapse.clot --compile
+cd companion && blood build --release -o synapsed
+```
+
+1. Add `synapse.clot` to the game **next to** your own mod's `.clot`. Do not fuse the two into one pack: mods fused together only reload together.
+2. Start the game with `-Dmarrow.agent=true`.
+3. Start the companion:
+
+```sh
+synapsed --agent claude --game-dir <game folder> --mod-dir <your mod> --dev
+```
+
+`--dev` also runs `marrow dev` on your mod, so saves reload and build errors show up in chat. Leave it out if you already run `marrow dev` yourself.
+
+## In the game
+
+| | |
 | --- | --- |
-| `/synapse <prompt>` (or `/syn`, `/ai`) | Emit a `SYN1` prompt locally without sending it to the game server |
-| `/synapse status` | Print current bridge state locally |
-| `/synapse cancel` | Cancel the active request |
+| `/ai <prompt>` | Ask the agent. `/syn` and `/synapse` work too |
+| Hold `R` | Say it instead, up to a minute |
+| `/ai status` | What is it doing? |
+| `/ai cancel` | Stop it |
 
-## Companion (`synapsed`)
+These commands stay on your computer and are never sent to a server. One prompt runs at a time, and the next one continues the same conversation.
 
-Zero external dependencies (`deps: []`), pure Blood (`656 KiB` release binary):
+## Any agent
+
+| | |
+| --- | --- |
+| `--agent claude` | Claude Code |
+| `--agent codex` | Codex |
+| `--agent cursor` | Cursor's `cursor-agent`, after `agent login` |
+| `--agent opencode` | OpenCode |
+| `-- <program> [args...]` | Any program that reads a prompt on stdin and prints an answer |
+| `--next` | Prints the next prompt and exits, for an agent that is already open |
+
+The agent runs in `--mod-dir` with your own login and settings. Claude and Codex are started with permission to edit files there. To let an agent look at the running game as well, add `marrow mcp` to its MCP servers.
+
+For an agent session you already have open, tell it: "run `synapsed --next --game-dir <dir>`, do what it prints, then run it again".
+
+## Voice
+
+Speech is turned into text on your own computer by [Hex](https://github.com/anomalyco/hex). Put `hex` on your PATH and run `hex model install` once. The recording is a temporary file that is deleted as soon as it has been read.
+
+`--stt <program>` uses something else: any program that takes a WAV file (48 kHz, mono, 16-bit) and prints what was said.
+
+## Test
 
 ```sh
-# Claude Code, Codex, OpenCode, Cursor/MCP queue, or custom CLI
-synapsed --game-dir <dir> --mod-dir <mod-dir> --agent claude
-synapsed --game-dir <dir> --mod-dir <mod-dir> --agent codex
-synapsed --game-dir <dir> --mod-dir <mod-dir> --agent opencode
-synapsed --game-dir <dir> --mod-dir <mod-dir> --agent queue
-
-# Local on-device transcription via Hex API v2 (accepts .wav or raw 48 kHz mono .pcm48)
-synapsed transcribe clip.pcm48 --stt hex --hex-ready '<ready-json>' --stt-model parakeet-tdt_ctc-110m
+marrow test . && marrow check . --strict-wiring
+cd companion && blood test && blood check && blood lint
 ```
 
-## Test & Build
-
-Requires `blood 0.0.22+` and Marrow `0.3.7` SDK.
-
-```sh
-# Mod
-marrow test . --sdk <path-to-marrow-sdk>
-marrow check . --strict-wiring
-marrow build . --release
-
-# Companion
-cd companion
-blood test && blood check && blood lint && blood build --release
-```
-
-## Upstream Marrow Issues Filed
-
-- `MarrowMC/marrow#596`: Expose `mod` and `all` filters in `mc_logs` inside `marrow mcp`.
-- `MarrowMC/marrow#597`: Add `local_msg` action to `POST /act`.
-- `MarrowMC/marrow#598`: Optional non-log mod-to-host dev event channel and streaming `/logs`.
-
-MIT license.
+How it works: [ARCHITECTURE.md](ARCHITECTURE.md). MIT license.

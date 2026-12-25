@@ -1,5 +1,4 @@
-/// synapsed: tiny out-of-process, agent-agnostic companion for Synapse.
-/// Reuses Marrow control.json + Hex local transcription API v2 with zero external deps.
+/// synapsed: carries prompts from the game to a coding agent and its answers back.
 Package {
     name: "synapsed"
     entry: "synapsed.main"

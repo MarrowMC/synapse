@@ -1,0 +1,193 @@
+/// The in-game half of Synapse: hands what the player types or says to `synapsed`.
+///
+/// Everything leaves through `Core.dev_emit`. Answers come back as local chat through
+/// Marrow's `POST /act`, so nothing here polls, reads files or opens a socket.
+namespace synapse
+
+/// `dev_emit` tag: a typed prompt, UTF-8.
+pub const TAG_PROMPT: u32 = 1u32
+/// `dev_emit` tag: stop the running request.
+pub const TAG_CANCEL: u32 = 2u32
+/// `dev_emit` tag: ask what is running.
+pub const TAG_STATUS: u32 = 3u32
+/// `dev_emit` tag: microphone sound, 48 kHz mono little-endian `i16`. An empty one starts a recording.
+pub const TAG_VOICE: u32 = 4u32
+/// `dev_emit` tag: the recording is complete.
+pub const TAG_VOICE_END: u32 = 5u32
+
+/// Held to talk.
+pub const TALK_KEY: u32 = marrow.KEY_R
+
+/// Samples moved per read. A tick brings 2400.
+pub const CHUNK: u64 = 4800u64
+
+priv const USAGE: str = "§7[synapse] §f/synapse <prompt>§7, §f/synapse status§7, §f/synapse cancel§7, or hold §fR§7 to talk"
+priv const NO_AGENT: str = "§c[synapse] start the game with -Dmarrow.agent=true to use this"
+priv const NO_MIC: str = "§c[synapse] the microphone could not be opened"
+
+/// What a `/synapse` command asks for.
+pub enum Command {
+    /// Show how to use it.
+    Usage
+    /// Ask what is running.
+    Status
+    /// Stop what is running.
+    Cancel
+    /// Send this to the agent.
+    Prompt { text: str }
+}
+
+/// Reads a command typed without its slash, or `.None` when it belongs to someone else.
+pub fn parse_command(raw: str) -> Option<Command> {
+    let s: str = raw.trim()
+    let end: u64 = s.find(" ") ?? s.len()
+    let name: str = s[0u64..end]
+    if name != "synapse" && name != "syn" && name != "ai" { return .None }
+    let rest: str = s[end..].trim()
+    if rest == "" || rest == "help" { return .Some(.Usage) }
+    if rest == "status" { return .Some(.Status) }
+    if rest == "cancel" || rest == "stop" { return .Some(.Cancel) }
+    .Some(.Prompt { text: rest })
+}
+
+/// Where push-to-talk is.
+@derive(Copy, Eq)
+pub enum Talk {
+    /// Key up, microphone closed.
+    Idle,
+    /// Key down, waiting for the device.
+    Opening,
+    /// Recording.
+    Live,
+    /// The microphone failed. Waits for the key to come up before trying again.
+    Refused,
+}
+
+/// What one tick of push-to-talk has to do.
+@derive(Copy, Eq)
+pub enum TalkDo {
+    /// Nothing.
+    Rest,
+    /// Open the microphone.
+    Open,
+    /// Start a recording.
+    Start,
+    /// Send what was heard since the last tick.
+    Send,
+    /// Send the rest and close the microphone.
+    Finish,
+    /// Close the microphone without a recording.
+    Drop,
+    /// Close it and tell the player it failed.
+    Fail,
+}
+
+/// Moves push-to-talk one tick. `mic` is `Mic.mic_state`.
+@budget(max_heap_allocs: 0)
+pub fn Talk.step(mut t: Talk, held: bool, mic: u32) -> TalkDo {
+    let (next, act): (Talk, TalkDo) = match t {
+        .Idle => if held { (.Opening, .Open) } else { (.Idle, .Rest) },
+        .Opening => if !held { (.Idle, .Drop) }
+            else if mic == marrow.MIC_LIVE { (.Live, .Start) }
+            else if mic == marrow.MIC_FAILED { (.Refused, .Fail) }
+            else { (.Opening, .Rest) },
+        .Live => if held && mic == marrow.MIC_LIVE { (.Live, .Send) } else { (if held { .Refused } else { .Idle }, .Finish) },
+        .Refused => (if held { .Refused } else { .Idle }, .Rest),
+    }
+    t = next
+    act
+}
+
+/// Everything the mod keeps between ticks.
+pub struct Synapse {
+    /// Push-to-talk.
+    pub talk: Talk
+    priv pcm: [i16; 4800]
+    priv raw: [u8; 9600]
+}
+
+/// At rest.
+pub fn Synapse.new() -> Synapse {
+    Synapse { talk: .Idle, pcm: [0i16; 4800], raw: [0u8; 9600] }
+}
+
+priv fn chat(text: str) needs { marrow.Ui } {
+    let _: bool = marrow.Ui.add_client_message(text, marrow.CLIENT_MSG_SYSTEM)
+}
+
+priv fn bar(text: str) needs { marrow.Ui } {
+    let _: bool = marrow.Ui.add_client_message(text, marrow.CLIENT_MSG_ACTIONBAR)
+}
+
+// `synapsed` replaces this line as soon as it hears the event, so it only stays when nobody listens.
+priv fn send(tag: u32, text: str) needs { marrow.Core, marrow.Ui } {
+    if marrow.Core.dev_emit(tag, text) { bar("§7[synapse] waiting for synapsed") } else { chat(NO_AGENT) }
+}
+
+// Returns whether the last read was full, so there may be more.
+priv fn Synapse.pump(mut m: Synapse) -> bool needs { marrow.Core, marrow.Mic } {
+    let n: u64 = marrow.Mic.mic_read(mut m.pcm).to_u64()
+    if n == 0u64 { return false }
+    for i in 0u64..n {
+        let v: u16 = marrow.pcm_i16_to_u16(m.pcm[i])
+        m.raw[i * 2u64] = (v & 0xFFu16).to_u8()
+        m.raw[i * 2u64 + 1u64] = (v >> 8u16).to_u8()
+    }
+    let _: bool = marrow.Core.dev_emit(TAG_VOICE, m.raw[0u64..n * 2u64])
+    n == CHUNK
+}
+
+/// Runs one tick of push-to-talk.
+pub fn Synapse.tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Ui } {
+    let down: bool = marrow.Input.key_down(TALK_KEY)
+    if !down && m.talk == .Idle { return }
+    // A key typed into a screen is not a request to talk, but opening one does not cut a sentence off.
+    let held: bool = down && (m.talk != .Idle || !marrow.Ui.gui_screen_open())
+    match m.talk.step(held, marrow.Mic.mic_state()) {
+        .Rest => {},
+        .Open => if !marrow.Mic.mic_open("") {
+            m.talk = .Refused
+            chat(NO_MIC)
+        },
+        .Start => if marrow.Core.dev_emit(TAG_VOICE, "") { bar("§a[synapse] listening") } else {
+            marrow.Mic.mic_close()
+            m.talk = .Refused
+            chat(NO_AGENT)
+        },
+        .Send => while m.pump() {},
+        .Finish => {
+            while m.pump() {}
+            marrow.Mic.mic_close()
+            send(TAG_VOICE_END, "")
+        },
+        .Drop => marrow.Mic.mic_close(),
+        .Fail => {
+            marrow.Mic.mic_close()
+            chat(NO_MIC)
+        },
+    }
+}
+
+/// Keeps `/synapse`, `/syn` and `/ai` away from the server and acts on them.
+pub fn on_client_command() needs { marrow.Core, marrow.Ui } {
+    let .Some(cmd) = parse_command(marrow.Core.command_text()) else { return }
+    marrow.Core.cancel_event()
+    match cmd {
+        .Usage => chat(USAGE),
+        .Status => send(TAG_STATUS, ""),
+        .Cancel => send(TAG_CANCEL, ""),
+        .Prompt { text } => send(TAG_PROMPT, text),
+    }
+}
+
+/// Push-to-talk. While the key is up this is one key check.
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Ui } {
+    let .Some(lease) = marrow.state_claim<Synapse>(|| Synapse.new()) else { return }
+    lease.value.tick()
+    marrow.state_release<Synapse>(move lease)
+}
+
+/// Frees the state before a reload.
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop<Synapse>()
+}

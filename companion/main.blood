@@ -1,263 +1,272 @@
-/// Entrypoint for `synapsed`: agent-agnostic companion for Synapse.
-///
-/// Reuses Marrow's `.marrow/control.json` (`GET /logs?mod=synapse`), atomic
-/// `config/synapse/status.tsv` replies, and local-first Hex API v2 transcription.
+/// `synapsed`: carries prompts from the game to a coding agent and its answers back.
 namespace synapsed
 
-priv fn usage() needs { std.sys.Stdio } {
-    let msg: str = "synapsed - tiny out-of-process companion for Synapse\n\n"
-    let full: str = "${msg}usage:\n  synapsed --game-dir <dir> [--mod-dir <dir>] [--agent claude|codex|opencode|queue[:dir]|cmd:<prog>...] [--once]\n  synapsed transcribe <file.wav|file.pcm48> --stt hex|opencode (--hex-ready <json> | --stt-url <http://127.0.0.1:port> --stt-token <tok>) --stt-model <id> [--lang en]\n"
-    try { std.sys.Stdio.write_out(full)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("synapsed: stdout write failed") } }
+priv const USAGE: str = "synapsed: talk to your coding agent from inside Minecraft\n\nusage:\n  synapsed --agent <claude|codex|cursor|opencode> [options]\n  synapsed [options] -- <program> [args...]    any agent that reads a prompt on stdin\n  synapsed --next [options]                    print the next prompt and exit, for an agent that is already open\n\noptions:\n  --game-dir <dir>   the game folder, with .marrow inside (default: .)\n  --mod-dir <dir>    the mod the agent works on (default: .)\n  --stt <program>    prints what is said in a WAV file (default: hex)\n  --dev              also run `marrow dev` on the mod and show reloads in the game\n"
+
+// The loop's pace. Everything it waits for is a person or a program that takes seconds.
+priv const PACE_MS: i64 = 200i64
+// The game fades the line above the hotbar after three seconds.
+priv const REMIND_NS: u64 = 2_000_000_000u64
+// 60 seconds of sound. More is a stuck key.
+priv const MOST_VOICE: u64 = 5_760_000u64
+priv const VOICE_BYTES_PER_MS: u64 = 96u64
+
+/// What to do with a prompt.
+pub enum Route {
+    /// Run this agent.
+    Run { agent: Agent }
+    /// Print it and exit.
+    Print
 }
 
-priv fn flag_val(args: Vec<str>, mut i: u64, name: str) -> Result<str, str> {
-    if i + 1u64 >= args.len() { return .Err("missing value for ${name}") }
-    i += 1u64
-    .Ok(args[i].clone())
+/// The command line, checked.
+pub struct Options {
+    /// The game folder.
+    pub game_dir: str
+    /// The mod the agent works on.
+    pub mod_dir: str
+    /// Transcriber program.
+    pub stt: str
+    /// Whether to run `marrow dev` too.
+    pub dev: bool
+    /// Where prompts go.
+    pub route: Route
 }
 
-priv fn append_inbox(dir: str, seq: u64, prompt: str) -> Result<(), str> needs { std.sys.Fs } {
-    let path: str = std.path.join(dir, "inbox.ndjson")
-    let line: str = "${format_inbox_json(seq, prompt)}\n"
-    try {
-        std.sys.Fs.make_dir_all(dir)?
-        let existing: str = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
-        let next: str = "${existing}${line}"
-        std.sys.Fs.write_atomic(path, next)?
-        .Ok(())
-    } catch {
-        std.sys.IoError { .. } => .Err("failed to append ${path}"),
-        std.Malformed { .. } => .Err("invalid UTF-8 in ${path}"),
-    }
-}
-
-priv fn dispatch_prompt(
-    game_dir: str,
-    mod_dir: str,
-    kind: AgentKind,
-    seq: u64,
-    prompt: str,
-) needs { std.sys.Fs, std.sys.Process } {
-    let _ = write_status_atomic(game_dir, seq, "WORKING", "working...")
-    match kind {
-        .FileQueue { dir } => {
-            let full_dir: str = std.path.join(game_dir, dir)
-            match append_inbox(full_dir, seq, prompt) {
-                .Ok { .. } => { let _ = write_status_atomic(game_dir, seq, "WORKING", "queued for agent") },
-                .Err { error } => { let _ = write_status_atomic(game_dir, seq, "ERROR", error) },
-            }
-        },
-        _ => {
-            let .Some(cmd) = build_agent_command(kind, prompt, mod_dir) else { return }
-            let res: Result<std.sys.Output, str> = try {
-                .Ok(std.sys.Process.run(cmd)?)
-            } catch {
-                std.sys.IoError { .. } => .Err("failed to run agent CLI"),
-                std.sys.Nonzero { .. } => .Err("agent exited non-zero"),
-            }
-            match res {
-                .Ok { value } => {
-                    let reply: str = summarize_reply(if value.stdout.len() > 0u64 { value.stdout } else { value.stderr })
-                    let _ = write_status_atomic(game_dir, seq, "REPLY", reply)
-                },
-                .Err { error } => { let _ = write_status_atomic(game_dir, seq, "ERROR", error) },
-            }
-        },
-    }
-}
-
-priv fn load_audio_as_wav(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
-    let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
-        std.sys.IoError { .. } => return .Err("failed to read ${path}"),
-    }
-    if !path.ends_with(".pcm48") { return .Ok(raw) }
-    let count: u64 = raw.len() / 2u64
-    let pcm48: Vec<i16> = Vec.with_capacity<i16>(count)
-    for i in 0u64..count {
-        let lo: u16 = raw[i * 2u64].to_u16()
-        let hi: u16 = raw[i * 2u64 + 1u64].to_u16()
-        pcm48.push(((hi << 8u16) | lo).to_i16())
-    }
-    if !has_speech(pcm48.view_of(), -45.0f32) {
-        return .Err("no speech detected")
-    }
-    let pcm16: Vec<i16> = Vec.new<i16>()
-    downsample_48_to_16(pcm48.view_of(), mut pcm16)
-    let wav: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pcm16.len() * 2u64 + 44u64)
-    encode_wav_mono_i16(pcm16.view_of(), STT_SAMPLE_RATE, mut wav)
-    .Ok(std.bytes.Bytes.into_vec(move wav))
-}
-
-priv fn cmd_transcribe(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net } {
-    if args.len() < 2u64 { usage()
-        return 2u8
-    }
-    let audio_path: str = args[1u64].clone()
-    let mode: str = "hex"
-    let url: str = ""
-    let token: str = ""
-    let hex_ready: str = ""
-    let model: str = ""
-    let lang: str = "en"
-    let i: u64 = 2u64
-    while i < args.len() {
-        let a: str = args[i].clone()
-        let v_res: Result<str, str> = if a == "--stt" || a == "--stt-url" || a == "--stt-token" || a == "--hex-ready" || a == "--stt-model" || a == "--lang" {
-            flag_val(args, mut i, a)
-        } else {
-            .Err("unknown flag: ${a}")
-        }
-        let v: str = match v_res {
-            .Ok { value } => value,
-            .Err { error } => { std.sys.Stdio.eprintln("synapsed: ${error}")
-                return 2u8
-            },
-        }
-        if a == "--stt" { mode = v }
-        else if a == "--stt-url" { url = v }
-        else if a == "--stt-token" { token = v }
-        else if a == "--hex-ready" { hex_ready = v }
-        else if a == "--stt-model" { model = v }
-        else if a == "--lang" { lang = v }
-        i += 1u64
-    }
-    let endpoint: LocalEndpoint = if hex_ready.len() > 0u64 {
-        let .Some(ep) = parse_hex_ready_line(hex_ready) else {
-            std.sys.Stdio.eprintln("synapsed: invalid --hex-ready JSON line")
-            return 2u8
-        }
-        ep
-    } else {
-        let .Some(port) = parse_loopback_port(url) else {
-            std.sys.Stdio.eprintln("synapsed: --stt-url must be http://127.0.0.1:<port>")
-            return 2u8
-        }
-        if !is_valid_token(token) {
-            std.sys.Stdio.eprintln("synapsed: missing or invalid --stt-token")
-            return 2u8
-        }
-        LocalEndpoint { port, token }
-    }
-    let backend: SttBackend = if mode == "hex" {
-        .Hex { endpoint, model, lang }
-    } else if mode == "opencode" {
-        .OpenCode { endpoint, model }
-    } else {
-        std.sys.Stdio.eprintln("synapsed: unknown --stt '${mode}' (expected hex|opencode)")
-        return 2u8
-    }
-    let wav: Vec<u8> = match load_audio_as_wav(audio_path) {
-        .Ok { value } => value,
-        .Err { error } => {
-            std.sys.Stdio.eprintln("synapsed: ${error}")
-            return 1u8
-        },
-    }
-    match transcribe_wav(backend, wav.view_of()) {
-        .Ok { value } => {
-            let line: str = "${value}\n"
-            try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("synapsed: stdout write failed")
-                return 1u8
-            } }
-            0u8
-        },
-        .Err { error } => {
-            std.sys.Stdio.eprintln("synapsed: ${error}")
-            1u8
-        },
-    }
-}
-
-priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net } {
-    let args: Vec<str> = std.os.args()
-    if args.len() == 0u64 || args[0u64] == "-h" || args[0u64] == "--help" {
-        usage()
-        return 0u8
-    }
-    if args[0u64] == "transcribe" { return cmd_transcribe(args) }
-
+/// Reads the command line.
+pub fn parse_options(args: Vec<str>) -> Result<Options, str> {
     let game_dir: str = "."
     let mod_dir: str = "."
-    let agent_spec: str = "queue"
-    let once: bool = false
+    let stt: str = "hex"
+    let dev: bool = false
+    let route: Option<Route> = .None
     let i: u64 = 0u64
     while i < args.len() {
         let a: str = args[i].clone()
-        if a == "--once" { once = true
-            i += 1u64
-            continue
-        }
-        let v_res: Result<str, str> = if a == "--game-dir" || a == "--mod-dir" || a == "--agent" {
-            flag_val(args, mut i, a)
-        } else {
-            .Err("unknown argument: ${a}")
-        }
-        let v: str = match v_res {
-            .Ok { value } => value,
-            .Err { error } => { std.sys.Stdio.eprintln("synapsed: ${error}")
-                return 2u8
-            },
-        }
-        if a == "--game-dir" { game_dir = v }
-        else if a == "--mod-dir" { mod_dir = v }
-        else if a == "--agent" { agent_spec = v }
         i += 1u64
-    }
-
-    let agent_kind: AgentKind = match parse_agent_kind(agent_spec) {
-        .Ok { value } => value,
-        .Err { error } => { std.sys.Stdio.eprintln("synapsed: ${error}")
-            return 2u8
-        },
-    }
-    let ctrl_path: str = std.path.join(std.path.join(game_dir, ".marrow"), "control.json")
-    let next_seq: u64 = 0u64
-    let out_seq: u64 = 1u64
-    loop {
-        let raw_ctrl: str = try { std.sys.Fs.read_text(ctrl_path)? } catch {
-            std.sys.IoError { .. } => {
-                if once { std.sys.Stdio.eprintln("synapsed: control.json not found at ${ctrl_path}")
-                    return 1u8
-                }
-                std.sys.Clock.sleep(std.time.millis(500i64))
-                continue
-            },
-            std.Malformed { .. } => {
-                if once { return 1u8 }
-                std.sys.Clock.sleep(std.time.millis(500i64))
-                continue
-            },
-        }
-        let .Some(ci) = parse_control_json(raw_ctrl) else {
-            if once { std.sys.Stdio.eprintln("synapsed: invalid control.json")
-                return 1u8
-            }
-            std.sys.Clock.sleep(std.time.millis(500i64))
+        if a == "--dev" { dev = true
             continue
         }
-        let path: str = "/logs?mod=synapse&since=${next_seq}"
-        if loopback_http(ci.port, ci.token, "GET", path, "", [], 2000i64) is .Ok { value: resp } && resp.status == 200u32 {
-            let events: Vec<SynEvent> = extract_syn1_events(resp.body_text(), mut next_seq)
-            for k in 0u64..events.len() {
-                match events[k] {
-                    .Prompt { seq: _, text } => {
-                        dispatch_prompt(game_dir, mod_dir, agent_kind, out_seq, text)
-                        out_seq += 1u64
-                    },
-                    .Cancel { seq: _ } => {
-                        let _ = write_status_atomic(game_dir, out_seq, "CANCELLED", "cancelled")
-                        out_seq += 1u64
-                    },
-                }
+        let chosen: Option<Route> = if a == "--next" { .Some(.Print) } else if a == "--" {
+            let argv: Vec<str> = Vec.new<str>()
+            for k in i..args.len() { argv.push(args[k].clone()) }
+            i = args.len()
+            if argv.len() == 0u64 { return .Err("-- needs a program after it") }
+            .Some(.Run { agent: .Custom { argv } })
+        } else { .None }
+        if chosen is .None {
+            if a != "--agent" && a != "--game-dir" && a != "--mod-dir" && a != "--stt" { return .Err("unknown option ${a}") }
+            if i == args.len() { return .Err("${a} needs a value") }
+            let v: str = args[i].clone()
+            i += 1u64
+            if a == "--game-dir" { game_dir = v } else if a == "--mod-dir" { mod_dir = v } else if a == "--stt" { stt = v } else {
+                let .Some(agent) = Agent.named(v) else { return .Err("unknown agent ${v}, use -- to run any program") }
+                chosen = .Some(.Run { agent })
             }
         }
-        if once { return 0u8 }
-        std.sys.Clock.sleep(std.time.millis(250i64))
+        if chosen is .Some(_) {
+            if route is .Some(_) { return .Err("pick one of --agent, --next and --") }
+            route = move chosen
+        }
+    }
+    let .Some(route) = move route else { return .Err("say which agent to use with --agent, --next or --") }
+    .Ok(Options { game_dir, mod_dir, stt, dev, route })
+}
+
+/// The daemon between loop turns.
+priv struct Daemon {
+    priv opts: Options
+    priv game: Option<Game>
+    priv job: Job
+    priv child: Option<Child>
+    priv dev: Option<Child>
+    priv voice: std.bytes.Bytes
+    priv wav_path: str
+    // Whether the agent has a conversation to go on with.
+    priv met: bool
+    priv reminded: u64
+}
+
+priv fn Daemon.show(d: Daemon, text: str, kind: str) needs { std.sys.Net, std.sys.Stdio } {
+    if text == "" { return }
+    let shown: bool = match d.game {
+        .Some(g) => g.show(text, kind),
+        .None => false,
+    }
+    // An answer the game cannot take is still an answer.
+    if !shown && kind == "system" { std.sys.Stdio.eprintln(tidy(text, REPLY_BYTES)) }
+}
+
+// Fills a slot. Whatever was still running there is stopped, never forgotten.
+priv fn keep(mut slot: Option<Child>, move c: Child) needs { std.sys.Process } {
+    if std.mem.replace<Option<Child>>(mut slot, .Some(move c)) is .Some(old) { old.stop() }
+}
+
+priv fn Daemon.launch(mut d: Daemon, argv: Vec<str>, input: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    match Child.start(argv, d.opts.mod_dir, input) {
+        .Ok { value } => {
+            d.reminded = value.since
+            keep(mut d.child, move value)
+        },
+        .Err { error } => { let _: Option<str> = d.handle(.Ended { ok: false, text: error }) },
     }
 }
 
-/// Process entrypoint providing standard OS services for the out-of-process companion.
+// A recording is not left lying around, however the job ended.
+priv fn Daemon.forget_sound(d: Daemon) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        if std.sys.Fs.exists(d.wav_path)? { std.sys.Fs.remove(d.wav_path)? }
+    } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("synapsed: could not delete ${d.wav_path}") }
+}
+
+// Returns the prompt when it is to be printed.
+priv fn Daemon.handle(mut d: Daemon, ev: Event) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let step: Step = d.job.step(ev)
+    d.show(step.chat, "system")
+    d.show(step.bar, "actionbar")
+    match step.act {
+        .Rest => {},
+        .Kill => {
+            if d.child.take() is .Some(c) { c.stop() }
+            d.forget_sound()
+        },
+        .Hear => {
+            let sound: Vec<u8> = wav(d.voice.view_of())
+            let written: bool = try {
+                std.sys.Fs.write(d.wav_path, sound)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if !written { return d.handle(.Ended { ok: false, text: "could not write ${d.wav_path}" }) }
+            d.launch(transcriber(d.opts.stt, d.wav_path), "")
+        },
+        .Ask { prompt } => match d.opts.route {
+            .Print => return .Some(prompt),
+            .Run { agent } => d.launch(agent.argv(d.met), brief(prompt)),
+        },
+    }
+    .None
+}
+
+priv fn Daemon.receive(mut d: Daemon, s: Sent) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    if s.tag == TAG_VOICE {
+        if s.data.len() == 0u64 { d.voice.clear() }
+        if d.voice.len() + s.data.len() <= MOST_VOICE { d.voice.push_bytes(s.data.view_of()) }
+        return .None
+    }
+    if s.tag == TAG_PROMPT { return d.handle(.Prompt { text: std.text.from_utf8_lossy(s.data.view_of()) }) }
+    if s.tag == TAG_VOICE_END { return d.handle(.Spoke { ms: d.voice.len() / VOICE_BYTES_PER_MS }) }
+    if s.tag == TAG_CANCEL { return d.handle(.Cancel) }
+    if s.tag == TAG_STATUS { return d.handle(.Status) }
+    .None
+}
+
+priv fn Daemon.watch_child(mut d: Daemon) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let .Some(c) = d.child.take() else { return .None }
+    let .Some(exit) = c.poll() else {
+        let now: u64 = std.sys.Clock.now()
+        if now - d.reminded >= REMIND_NS {
+            d.reminded = now
+            d.show(busy_line(d.job, (now - c.since) / 1_000_000_000u64), "actionbar")
+        }
+        keep(mut d.child, move c)
+        return .None
+    }
+    let ev: Event = c.answer(exit)
+    c.stop()
+    if d.job == .Hearing { d.forget_sound() }
+    if d.job == .Working && ev is .Ended { ok: true, .. } { d.met = true }
+    d.handle(ev)
+}
+
+priv fn Daemon.watch_dev(mut d: Daemon) needs { std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let .Some(c) = d.dev.take() else { return }
+    let ended: Option<std.sys.Exit> = c.poll()
+    let text: str = std.text.from_utf8_lossy(c.out.view_of())
+    let lines: Vec<str> = text.split("\n")
+    let last: u64 = lines.len() - 1u64
+    for i in 0u64..last {
+        if dev_line(lines[i]) is .Some((chat, bar)) {
+            d.show(chat, "system")
+            d.show(bar, "actionbar")
+        }
+    }
+    if ended is .Some(exit) {
+        if c.answer(exit) is .Ended { text: why, .. } { d.show("§c[synapse] marrow dev stopped: ${why}", "system") }
+        c.stop()
+        return
+    }
+    // A line may still be on its way.
+    c.out.clear()
+    c.out.push_str(lines[last])
+    keep(mut d.dev, move c)
+}
+
+priv fn Daemon.turn(mut d: Daemon) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    if d.game is .None {
+        d.game = Game.find(d.opts.game_dir)
+        if d.game is .Some(_) {
+            d.voice.clear()
+            std.sys.Stdio.eprintln("synapsed: connected")
+        }
+    }
+    let sent: Vec<Sent> = Vec.new<Sent>()
+    if d.game.take() is .Some(g) {
+        if g.listen(mut sent) { d.game = .Some(move g) } else { std.sys.Stdio.eprintln("synapsed: waiting for the game") }
+    }
+    for i in 0u64..sent.len() {
+        if d.receive(sent[i]) is .Some(p) { return .Some(p) }
+    }
+    d.watch_dev()
+    d.watch_child()
+}
+
+priv fn Daemon.close(move d: Daemon) needs { std.sys.Process } {
+    let Daemon { child, dev, .. } = move d
+    if move child is .Some(c) { c.stop() }
+    if move dev is .Some(c) { c.stop() }
+}
+
+priv fn run() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0u64 || args[0u64] == "-h" || args[0u64] == "--help" {
+        std.sys.Stdio.eprintln(USAGE)
+        return if args.len() == 0u64 { 2u8 } else { 0u8 }
+    }
+    let opts: Options = match parse_options(args) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            std.sys.Stdio.eprintln("synapsed: ${error}")
+            return 2u8
+        },
+    }
+    let dev: Option<Child> = if !opts.dev { .None } else {
+        match Child.start(["marrow", "dev", opts.mod_dir.clone(), "--game-dir", opts.game_dir.clone(), "--json"], "", "") {
+            .Ok { value } => .Some(move value),
+            .Err { error } => {
+                std.sys.Stdio.eprintln("synapsed: ${error}")
+                return 1u8
+            },
+        }
+    }
+    let wav_path: str = std.path.join(std.sys.temp_dir(), "synapse-${std.sys.Process.pid()}.wav")
+    let d: Daemon = Daemon {
+        opts: move opts, game: .None, job: .Idle, child: .None, dev: move dev,
+        voice: std.bytes.Bytes.new(), wav_path, met: false, reminded: 0u64,
+    }
+    std.sys.Stdio.eprintln("synapsed: waiting for the game")
+    let prompt: Option<str> = .None
+    while prompt is .None {
+        std.sys.Clock.sleep(std.time.millis(PACE_MS))
+        prompt = d.turn()
+    }
+    d.close()
+    try {
+        std.sys.Stdio.write_out(brief(prompt ?? ""))?
+        0u8
+    } catch { std.sys.IoError { .. } => 1u8 }
+}
+
+/// Process entry point.
 pub fn main() -> u8 {
     provide { std.sys.Host } { run() }
 }

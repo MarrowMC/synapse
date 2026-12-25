@@ -1,144 +1,141 @@
-/// Agent-agnostic dispatch adapter for `synapsed`.
+/// The programs `synapsed` runs: coding agents, a transcriber and `marrow dev`.
 ///
-/// Works with Claude Code, Codex, OpenCode, Cursor (via file queue / MCP),
-/// or any custom CLI. Prompts are passed directly as argv items (never via shell).
+/// A prompt always goes in through stdin, never on a command line, so nothing a player types can
+/// be read as a flag or by the `cmd.exe` behind an npm shim.
 namespace synapsed
 
-/// Maximum UTF-8 byte length kept for a single status/reply message written to `status.tsv`.
-pub const REPLY_MAX_BYTES: u64 = 900u64
-
-/// Maximum time allowed for one agent invocation before timing out cleanly (5 minutes).
-pub const AGENT_TIMEOUT_NS: u64 = 300_000_000_000u64
-
-/// Supported coding-agent execution modes.
-pub enum AgentKind {
-    /// Claude Code headless CLI (`claude -p <prompt> --output-format text`).
+/// A coding agent that takes a prompt on stdin and prints its answer.
+pub enum Agent {
+    /// Claude Code.
     Claude
-    /// Codex headless CLI (`codex exec <prompt>`).
+    /// Codex.
     Codex
-    /// OpenCode headless CLI (`opencode run <prompt>`).
+    /// Cursor's `cursor-agent`.
+    Cursor
+    /// OpenCode.
     OpenCode
-    /// Universal custom CLI (`program`, `args` with optional `{prompt}` placeholder).
-    Custom { program: str, args: Vec<str> }
-    /// Universal inbox file queue for Cursor, MCP agents, or external scripts.
-    FileQueue { dir: str }
+    /// Any other program with its arguments.
+    Custom { argv: Vec<str> }
 }
 
-/// Parses `--agent <spec>`: `claude`, `codex`, `opencode`, `queue`, `queue:<dir>`, or `cmd:<prog> [args...]`.
-pub fn parse_agent_kind(spec_raw: str) -> Result<AgentKind, str> {
-    let spec: str = spec_raw.trim()
-    if spec == "claude" { return .Ok(.Claude) }
-    if spec == "codex" { return .Ok(.Codex) }
-    if spec == "opencode" { return .Ok(.OpenCode) }
-    if spec == "queue" || spec == "file" { return .Ok(.FileQueue { dir: ".synapse" }) }
-    if spec.starts_with("queue:") {
-        let dir: str = spec[6u64..].trim()
-        if dir.len() == 0u64 { return .Err("queue: requires a directory path") }
-        return .Ok(.FileQueue { dir })
-    }
-    if spec.starts_with("cmd:") {
-        let parts: Vec<str> = spec[4u64..].trim().split(" ")
-        let clean: Vec<str> = Vec.new<str>()
-        for i in 0u64..parts.len() {
-            if parts[i].len() > 0u64 { clean.push(parts[i].clone()) }
-        }
-        if clean.len() == 0u64 { return .Err("cmd: requires a program name") }
-        let program: str = clean[0u64].clone()
-        let args: Vec<str> = Vec.new<str>()
-        for i in 1u64..clean.len() {
-            args.push(clean[i].clone())
-        }
-        return .Ok(.Custom { program, args })
-    }
-    .Err("unknown --agent '${spec}' (expected claude|codex|opencode|queue[:dir]|cmd:<prog> ...)")
+/// Finds a built-in agent by name.
+pub fn Agent.named(name: str) -> Option<Agent> {
+    if name == "claude" { return .Some(.Claude) }
+    if name == "codex" { return .Some(.Codex) }
+    if name == "cursor" { return .Some(.Cursor) }
+    if name == "opencode" { return .Some(.OpenCode) }
+    .None
 }
 
-/// Builds a shell-free `std.sys.Command` for a CLI-backed `AgentKind`.
-/// Returns `.None` for `FileQueue` (handled via `inbox.ndjson` instead of spawning).
-pub fn build_agent_command(kind: AgentKind, prompt: str, cwd: str) -> Option<std.sys.Command> {
-    let (program, args): (str, Vec<str>) = match kind {
-        .Claude => ("claude", ["-p", prompt.clone(), "--output-format", "text"]),
-        .Codex => ("codex", ["exec", prompt.clone()]),
-        .OpenCode => ("opencode", ["run", prompt.clone()]),
-        .Custom { program, args: template } => {
-            let out_args: Vec<str> = Vec.new<str>()
-            let substituted: bool = false
-            for i in 0u64..template.len() {
-                if template[i] == "{prompt}" {
-                    out_args.push(prompt.clone())
-                    substituted = true
-                } else {
-                    out_args.push(template[i].clone())
-                }
-            }
-            if !substituted { out_args.push(prompt.clone()) }
-            (program.clone(), out_args)
+/// The command line. With `again` the agent picks up the conversation it had in this folder.
+/// Each agent may edit files there; anything more is up to the player's own agent settings.
+pub fn Agent.argv(a: Agent, again: bool) -> Vec<str> {
+    match a {
+        .Claude => {
+            let v: Vec<str> = ["claude", "-p", "--output-format", "text", "--permission-mode", "acceptEdits"]
+            if again { v.push("--continue") }
+            v
         },
-        .FileQueue { .. } => return .None,
+        .Codex => {
+            let v: Vec<str> = ["codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write"]
+            if again {
+                v.push("resume")
+                v.push("--last")
+            }
+            v.push("-")
+            v
+        },
+        .Cursor => {
+            let v: Vec<str> = ["cursor-agent", "-p", "--output-format", "text", "--trust"]
+            if again { v.push("--continue") }
+            v
+        },
+        .OpenCode => {
+            let v: Vec<str> = ["opencode", "run"]
+            if again { v.push("--continue") }
+            v
+        },
+        .Custom { argv } => argv.clone(),
     }
-    .Some(std.sys.Command {
-        program,
-        args,
-        cwd: cwd.clone(),
-        stdout: .Capture,
-        stderr: .Capture,
-        timeout_ns: AGENT_TIMEOUT_NS,
-    })
 }
 
-/// Formats one universal `inbox.ndjson` line for Cursor / MCP / custom queue consumers.
-pub fn format_inbox_json(seq: u64, prompt: str) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prompt.len() + 64u64)
-    b.push_str("{\"seq\":")
-    b.push_u64(seq)
-    b.push_str(",\"prompt\":")
-    push_json_str(mut b, prompt)
-    b.push_byte('}')
-    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+/// The command line that prints what is said in `wav`. Anything but `hex` is a program that takes
+/// the file as its only argument.
+pub fn transcriber(name: str, wav: str) -> Vec<str> {
+    if name == "hex" { ["hex", "transcribe", wav.clone()] } else { [name.clone(), wav.clone()] }
 }
 
-/// Collapses agent output into one clean, ANSI-free, UTF-8-safe line within `REPLY_MAX_BYTES`.
-pub fn summarize_reply(raw: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), REPLY_MAX_BYTES))
+/// What the agent reads: where the prompt comes from, then the prompt.
+pub fn brief(prompt: str) -> str {
+    "This prompt was sent from inside a running Minecraft game. The player is testing the Marrow mod in this folder and it reloads live when you save. Make the change, then answer in one or two short plain sentences with no markdown.\n\n${prompt}\n"
+}
+
+/// Most of a chat message the game accepts, less the prefix.
+pub const REPLY_BYTES: u64 = 900u64
+
+/// Folds program output into one chat line of at most `max` bytes: no escape codes, no control
+/// characters, no `§` formatting, never half a character.
+pub fn tidy(raw: str, max: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), max) + 3u64)
+    let gap: bool = false
     let i: u64 = 0u64
-    let n: u64 = raw.len()
-    let prev_space: bool = true
-    while i < n {
+    while i < raw.len() {
         let b: u8 = raw.byte(i)
-        if b == 0x1Bu8 && i + 1u64 < n && raw.byte(i + 1u64) == '[' {
+        if b == 0x1Bu8 {
+            i = after_escape(raw, i)
+            continue
+        }
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            gap = out.len() > 0u64
+            i += 1u64
+            continue
+        }
+        let n: u64 = if b < 0x80u8 { 1u64 } else if b < 0xE0u8 { 2u64 } else if b < 0xF0u8 { 3u64 } else { 4u64 }
+        if n == 2u64 && b == 0xC2u8 && raw.byte(i + 1u64) == 0xA7u8 {
             i += 2u64
-            while i < n {
-                let c: u8 = raw.byte(i)
-                i += 1u64
-                if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { break }
-            }
             continue
         }
-        if b == '\n' || b == '\r' || b == '\t' || b == ' ' {
-            if !prev_space && out.len() < REPLY_MAX_BYTES {
-                out.push_byte(' ')
-                prev_space = true
-            }
-            i += 1u64
-            continue
+        if out.len() + n + (if gap { 1u64 } else { 0u64 }) > max {
+            out.push_str("...")
+            break
         }
-        if b < 0x20u8 || b == 0x7Fu8 {
-            i += 1u64
-            continue
-        }
-        if out.len() >= REPLY_MAX_BYTES { break }
-        out.push_byte(b)
-        prev_space = false
+        if gap { out.push_byte(' ') }
+        gap = false
+        out.push_str_range(raw, i, n)
+        i += n
+    }
+    out.into_str_lossy()
+}
+
+// `ESC [ ... letter` is a colour or cursor code, `ESC ] ... BEL` a title or link.
+priv fn after_escape(raw: str, at: u64) -> u64 {
+    let i: u64 = at + 1u64
+    if i >= raw.len() { return i }
+    let title: bool = raw.byte(i) == ']'
+    if !title && raw.byte(i) != '[' { return i + 1u64 }
+    i += 1u64
+    while i < raw.len() {
+        let b: u8 = raw.byte(i)
         i += 1u64
+        if title && b == 0x07u8 { break }
+        if title && b == 0x1Bu8 { return std.num.min(i + 1u64, raw.len()) }
+        if !title && b >= 0x40u8 && b <= 0x7Eu8 { break }
     }
-    let slice_len: u64 = out.len()
-    while slice_len > 0u64 && out.view_of()[slice_len - 1u64] == ' ' {
-        slice_len -= 1u64
+    i
+}
+
+/// What the player sees for one line of `marrow dev --json`: chat text and hotbar text.
+pub fn dev_line(line: str) -> Option<(str, str)> {
+    let c: std.json.Cursor = std.json.Cursor.new(line)
+    let event: str = try { c.field("event")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+    if event == "building" { return .Some(("", "§b[synapse] building")) }
+    if event == "trap" {
+        let why: str = try { c.field("trap_msg")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+        return .Some(("§c[synapse] mod trap: ${tidy(why, 300u64)}", ""))
     }
-    let safe_end: u64 = slice_len
-    while safe_end > 0u64 && !std.bytes.is_valid_utf8(out.view_of()[0u64..safe_end]) {
-        safe_end -= 1u64
-    }
-    if safe_end == 0u64 { return "done" }
-    try { std.text.from_utf8_slice(out.view_of()[0u64..safe_end])? } catch { std.Malformed { .. } => "done" }
+    if event != "build" && event != "reload" { return .None }
+    let ok: bool = try { c.field("ok")?.as_bool()? } catch { std.json.Bad { .. } => return .None }
+    if ok { return if event == "reload" { .Some(("", "§a[synapse] reloaded")) } else { .None } }
+    let why: str = try { c.field("error")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+    .Some(("§c[synapse] ${event} failed: ${tidy(why, 300u64)}", ""))
 }

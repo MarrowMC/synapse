@@ -1,0 +1,107 @@
+/// A program running next to the loop, never blocking it.
+namespace synapsed
+
+/// Most output kept from one program.
+priv const MOST_OUTPUT: u64 = 1_048_576u64
+// A program that ended may leave a helper holding its pipes. Its last words get this long.
+priv const LAST_WORDS_NS: u64 = 250_000_000u64
+
+/// A running program and what it has printed so far.
+pub struct Child {
+    priv io: std.sys.IoChild
+    /// What it wrote to stdout.
+    pub out: std.bytes.Bytes
+    priv err: std.bytes.Bytes
+    /// When it started, on `Clock.now`.
+    pub since: u64
+}
+
+/// The command for `argv`. npm installs agents on Windows as `.cmd` files, which only `cmd.exe`
+/// runs. Quotes keep an argument whole there, except for the few characters refused here.
+pub fn command_for(program: str, argv: Vec<str>) -> Result<std.sys.Command, str> {
+    if !std.sys.win_is_batch_extension(program) {
+        let cmd: std.sys.Command = std.sys.command(program)
+        for i in 1u64..argv.len() { cmd.args.push(argv[i].clone()) }
+        return .Ok(cmd)
+    }
+    let line: str = "\"${program}\""
+    for i in 1u64..argv.len() {
+        for k in 0u64..argv[i].len() {
+            let b: u8 = argv[i].byte(k)
+            if b == '"' || b == '%' || b < 0x20u8 { return .Err("'${argv[0u64]}' is a batch file and cannot take the argument ${argv[i]}") }
+        }
+        line = "${line} \"${argv[i]}\""
+    }
+    .Ok(std.sys.Command.win_shell("cmd.exe", line))
+}
+
+/// Starts `argv` in `cwd` with `input` on its stdin.
+pub fn Child.start(argv: Vec<str>, cwd: str, input: str) -> Result<Child, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(program) = std.sys.which(argv[0u64], .AllowScripts) else { return .Err("'${argv[0u64]}' is not installed or not on PATH") }
+    let cmd: std.sys.Command = command_for(program, argv)?
+    cmd.cwd = cwd.clone()
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    let io: std.sys.IoChild = match move spawned {
+        .Ok { value } => move value,
+        .Err { .. } => return .Err("could not start '${argv[0u64]}' in ${cwd}"),
+    }
+    // A program may end without reading its input. That only matters to the player if it then fails.
+    let err: std.bytes.Bytes = std.bytes.Bytes.new()
+    try { std.sys.IoChild.write_all(mut io, input)? } catch { std.sys.IoError { .. } => err.push_str("it did not read the prompt. ") }
+    std.sys.IoChild.close_stdin(mut io)
+    .Ok(Child { io: move io, out: std.bytes.Bytes.new(), err: move err, since: std.sys.Clock.now() })
+}
+
+/// Takes what it printed. Returns how it ended, or `.None` while it runs.
+pub fn Child.poll(mut c: Child) -> Option<std.sys.Exit> needs { std.sys.Clock } {
+    drain(mut c.io, mut c.out, mut c.err)
+    let ended: Option<std.sys.Exit> = try { std.sys.IoChild.try_wait(mut c.io)? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
+    if ended is .None { return .None }
+    let until: u64 = std.sys.Clock.now() + LAST_WORDS_NS
+    while !drain(mut c.io, mut c.out, mut c.err) && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    ended
+}
+
+// Reads whatever is there. Returns whether both pipes are at their end.
+priv fn drain(mut io: std.sys.IoChild, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes) -> bool {
+    let out_done: bool = false
+    let err_done: bool = false
+    while out.len() < MOST_OUTPUT {
+        let n: u64 = try { std.sys.IoChild.read_stdout_within(mut io, mut out, 0u64)? } catch { std.sys.IoError { kind, .. } => {
+            out_done = kind != .TimedOut
+            break
+        } }
+        if n == 0u64 {
+            out_done = true
+            break
+        }
+    }
+    while err.len() < MOST_OUTPUT {
+        let n: u64 = try { std.sys.IoChild.read_stderr_within(mut io, mut err, 0u64)? } catch { std.sys.IoError { kind, .. } => {
+            err_done = kind != .TimedOut
+            break
+        } }
+        if n == 0u64 {
+            err_done = true
+            break
+        }
+    }
+    out_done && err_done
+}
+
+/// Ends it, with everything it started.
+pub fn Child.stop(move c: Child) needs { std.sys.Process } {
+    let Child { io, .. } = move c
+    std.sys.IoChild.abort(move io)
+}
+
+/// Its answer as one chat line: stdout, or stderr when it said nothing there or failed quietly.
+pub fn Child.answer(c: Child, exit: std.sys.Exit) -> Event {
+    let ok: bool = exit is .Code { code: 0u8 }
+    let out: str = tidy(std.text.from_utf8_lossy(c.out.view_of()), REPLY_BYTES)
+    if ok || out != "" { return .Ended { ok, text: out } }
+    let err: str = tidy(std.text.from_utf8_lossy(c.err.view_of()), REPLY_BYTES)
+    .Ended { ok, text: if err != "" { err } else { "the program failed without saying why" } }
+}
