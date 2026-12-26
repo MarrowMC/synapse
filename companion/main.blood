@@ -9,6 +9,7 @@ priv const PACE_MS: i64 = 200i64
 priv const REMIND_NS: u64 = 2_000_000_000u64
 // 60 seconds of sound. More is a stuck key.
 priv const MOST_VOICE: u64 = 5_760_000u64
+priv const BUILDING: str = "§b[synapse] building"
 priv const VOICE_BYTES_PER_MS: u64 = 96u64
 
 /// What to do with a prompt.
@@ -87,6 +88,8 @@ priv struct Daemon {
     // When the running job started, and when the player last heard of it.
     priv since: u64
     priv reminded: u64
+    // `marrow dev` has a save it has not finished with.
+    priv building: bool
     // Only used by `--mcp`: the agent, and a prompt it has not picked up.
     priv seat: Seat
     priv inbox: Option<str>
@@ -166,12 +169,12 @@ priv fn Daemon.receive(mut d: Daemon, s: Sent) needs { std.sys.Clock, std.sys.En
     if s.tag == TAG_STATUS { d.handle(.Status) }
 }
 
-// Says that the job still runs, before the last note fades.
+// Says what still runs, before the last note fades.
 priv fn Daemon.remind(mut d: Daemon) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
     let now: u64 = std.sys.Clock.now()
-    if d.job == .Idle || now - d.reminded < REMIND_NS { return }
+    if (d.job == .Idle && !d.building) || now - d.reminded < REMIND_NS { return }
     d.reminded = now
-    d.show(if d.inbox is .Some(_) { "§7[synapse] waiting for your agent to listen" } else { busy_line(d.job, (now - d.since) / 1_000_000_000u64) }, "actionbar")
+    d.show(if d.job == .Idle { BUILDING } else if d.inbox is .Some(_) { "§7[synapse] waiting for your agent to listen" } else { busy_line(d.job, (now - d.since) / 1_000_000_000u64) }, "actionbar")
 }
 
 priv fn Daemon.watch_child(mut d: Daemon) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
@@ -187,6 +190,23 @@ priv fn Daemon.watch_child(mut d: Daemon) needs { std.sys.Clock, std.sys.Env, st
     d.handle(ev)
 }
 
+priv fn Daemon.dev_note(mut d: Daemon, note: DevNote) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    if note is .Trap { why } {
+        d.show("§c[synapse] mod trap: ${why}", "system")
+        return
+    }
+    d.building = note is .Building
+    match note {
+        .Building => {
+            d.reminded = std.sys.Clock.now()
+            d.show(BUILDING, "actionbar")
+        },
+        .Reloaded => d.show("§a[synapse] reloaded", "actionbar"),
+        .Broke { why } => d.show("§c[synapse] ${why}", "system"),
+        _ => {},
+    }
+}
+
 priv fn Daemon.watch_dev(mut d: Daemon) needs { std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio } {
     let .Some(c) = d.dev.take() else { return }
     let ended: Option<std.sys.Exit> = c.poll()
@@ -194,14 +214,12 @@ priv fn Daemon.watch_dev(mut d: Daemon) needs { std.sys.Clock, std.sys.Net, std.
     let lines: Vec<str> = text.split("\n")
     let last: u64 = lines.len() - 1u64
     for i in 0u64..last {
-        if dev_line(lines[i]) is .Some((chat, bar)) {
-            d.show(chat, "system")
-            d.show(bar, "actionbar")
-        }
+        if dev_line(lines[i]) is .Some(note) { d.dev_note(note) }
     }
     if ended is .Some(exit) {
         if c.answer(exit) is .Ended { text: why, .. } { d.show("§c[synapse] marrow dev stopped: ${why}", "system") }
         c.stop()
+        d.building = false
         return
     }
     // A line may still be on its way.
@@ -331,7 +349,7 @@ priv fn run() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
     let d: Daemon = Daemon {
         opts: move opts, game: .None, job: .Idle, child: .None, dev: move dev,
         voice: std.bytes.Bytes.new(), wav_path, met: false,
-        since: 0u64, reminded: 0u64, seat: .Away, inbox: .None,
+        since: 0u64, reminded: 0u64, building: false, seat: .Away, inbox: .None,
     }
     std.sys.Stdio.eprintln("synapsed: waiting for the game")
     if d.opts.route is .Mcp { d.serve() } else {

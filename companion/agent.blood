@@ -124,18 +124,32 @@ priv fn after_escape(raw: str, at: u64) -> u64 {
     i
 }
 
-/// What the player sees for one line of `marrow dev --json`: chat text and hotbar text.
-pub fn dev_line(line: str) -> Option<(str, str)> {
-    let c: std.json.Cursor = std.json.Cursor.new(line)
-    let event: str = try { c.field("event")?.as_str()? } catch { std.json.Bad { .. } => return .None }
-    if event == "building" { return .Some(("", "§b[synapse] building")) }
-    if event == "trap" {
-        let why: str = try { c.field("trap_msg")?.as_str()? } catch { std.json.Bad { .. } => return .None }
-        return .Some(("§c[synapse] mod trap: ${tidy(why, 300u64)}", ""))
-    }
-    if event != "build" && event != "reload" { return .None }
-    let ok: bool = try { c.field("ok")?.as_bool()? } catch { std.json.Bad { .. } => return .None }
-    if ok { return if event == "reload" { .Some(("", "§a[synapse] reloaded")) } else { .None } }
-    let why: str = try { c.field("error")?.as_str()? } catch { std.json.Bad { .. } => return .None }
-    .Some(("§c[synapse] ${event} failed: ${tidy(why, 300u64)}", ""))
+/// What `marrow dev` is up to.
+pub enum DevNote {
+    /// It saw a save.
+    Building
+    /// The build is done and there was nothing to reload.
+    Built
+    /// The game runs the new build.
+    Reloaded
+    /// The build or the reload failed. The game keeps the old one.
+    Broke { why: str }
+    /// The mod crashed.
+    Trap { why: str }
+}
+
+/// Reads one line of `marrow dev --json`.
+pub fn dev_line(line: str) -> Option<DevNote> {
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(line)
+        let event: str = c.field("event")?.as_str()?
+        if event == "building" { return .Some(.Building) }
+        if event == "trap" { return .Some(.Trap { why: tidy(c.field("trap_msg")?.as_str()?, 300u64) }) }
+        if event == "assets" {
+            return .Some(if c.field("reloaded")?.as_bool()? { .Reloaded } else { .Broke { why: "some assets did not reload: fix the file, or restart the game" } })
+        }
+        if event != "build" && event != "reload" { return .None }
+        if !c.field("ok")?.as_bool()? { return .Some(.Broke { why: "${event} failed: ${tidy(c.field("error")?.as_str()?, 300u64)}" }) }
+        .Some(if event == "reload" { .Reloaded } else { .Built })
+    } catch { std.json.Bad { .. } => .None }
 }

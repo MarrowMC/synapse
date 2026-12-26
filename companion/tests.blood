@@ -115,10 +115,12 @@ test "options need exactly one route" {
 
 test "marrow dev lines become short notes" {
     assert dev_line("{\"event\":\"watching\",\"dir\":\"x\"}") is .None
-    let .Some((_, bar)) = dev_line("{\"ok\":true,\"event\":\"reload\",\"reloaded\":true,\"mods\":[\"m\"],\"ms\":812.5,\"detail\":\"\"}") else { assert false; return }
-    assert bar.contains("reloaded")
-    let .Some((chat, _)) = dev_line("{\"ok\":false,\"event\":\"build\",\"ms\":3.1,\"error\":\"lib.blood:4:\\n  no such name\"}") else { assert false; return }
-    assert chat.contains("build failed: lib.blood:4: no such name")
+    assert dev_line("{\"event\":\"building\",\"dir\":\"x\",\"initial\":false}") is .Some(.Building)
+    assert dev_line("{\"ok\":true,\"event\":\"reload\",\"reloaded\":true,\"mods\":[\"m\"],\"ms\":812.5,\"detail\":\"\"}") is .Some(.Reloaded)
+    assert dev_line("{\"event\":\"assets\",\"reloaded\":true,\"ms\":4.0}") is .Some(.Reloaded)
+    assert dev_line("{\"event\":\"assets\",\"reloaded\":false,\"files\":[]}") is .Some(.Broke { .. })
+    let .Some(.Broke { why }) = dev_line("{\"ok\":false,\"event\":\"build\",\"ms\":3.1,\"error\":\"lib.blood:4:\\n  no such name\"}") else { assert false; return }
+    assert why == "build failed: lib.blood:4: no such name"
 }
 
 test "wav header states the real length and rate" {
