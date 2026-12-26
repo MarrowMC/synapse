@@ -5,7 +5,7 @@ Talk to your coding agent from inside Minecraft. Type `/ai make the fog warmer`,
 It is two small parts:
 
 - **The mod** (119 KiB) passes on what you type or say. With the key up, a tick is one key check and no allocation.
-- **`synapsed`** (652 KiB) runs beside the game, starts your agent and sends its answer back. Nothing slow happens inside the game.
+- **`synapsed`** (766 KiB) runs beside the game, starts your agent and sends its answer back. Nothing slow happens inside the game.
 
 ## Set up
 
@@ -46,11 +46,28 @@ These commands stay on your computer and are never sent to a server. One prompt 
 | `--agent cursor` | Cursor's `cursor-agent`, after `agent login` |
 | `--agent opencode` | OpenCode |
 | `-- <program> [args...]` | Any program that reads a prompt on stdin and prints an answer |
-| `--next` | Prints the next prompt and exits, for an agent that is already open |
 
-The agent runs in `--mod-dir` with your own login and settings. Claude and Codex are started with permission to edit files there. To let an agent look at the running game as well, add `marrow mcp` to its MCP servers.
+`synapsed` starts the agent in `--mod-dir` with your own login and settings. Claude and Codex may edit files there.
 
-For an agent session you already have open, tell it: "run `synapsed --next --game-dir <dir>`, do what it prints, then run it again".
+### Or the agent you already have open
+
+Add Synapse to any agent that knows MCP, in place of step 3:
+
+```json
+{
+  "mcpServers": {
+    "synapse": {
+      "command": "synapsed",
+      "args": ["--mcp", "--game-dir", "<game folder>", "--mod-dir", "<your mod>", "--dev"]
+    },
+    "marrow": { "command": "marrow", "args": ["mcp", "--game-dir", "<game folder>"] }
+  }
+}
+```
+
+Then tell it: "listen to the game". It gets two tools, `wait_for_player` and `reply`. The second server is Marrow's own and optional: with it the agent can also see and drive the game.
+
+An agent cannot be woken up over MCP, so it has to keep listening, and every quiet minute costs a small model turn. `--agent` costs nothing while you play. Let one agent listen at a time. `/ai cancel` drops the request, but only the agent itself can stop its work.
 
 ## Voice
 

@@ -1,7 +1,7 @@
 /// `synapsed`: carries prompts from the game to a coding agent and its answers back.
 namespace synapsed
 
-priv const USAGE: str = "synapsed: talk to your coding agent from inside Minecraft\n\nusage:\n  synapsed --agent <claude|codex|cursor|opencode> [options]\n  synapsed [options] -- <program> [args...]    any agent that reads a prompt on stdin\n  synapsed --next [options]                    print the next prompt and exit, for an agent that is already open\n\noptions:\n  --game-dir <dir>   the game folder, with .marrow inside (default: .)\n  --mod-dir <dir>    the mod the agent works on (default: .)\n  --stt <program>    prints what is said in a WAV file (default: hex)\n  --dev              also run `marrow dev` on the mod and show reloads in the game\n"
+priv const USAGE: str = "synapsed: talk to your coding agent from inside Minecraft\n\nusage:\n  synapsed --agent <claude|codex|cursor|opencode> [options]\n  synapsed [options] -- <program> [args...]    any agent that reads a prompt on stdin\n  synapsed --mcp [options]                     MCP server on stdin and stdout, for an agent that is already open\n\noptions:\n  --game-dir <dir>   the game folder, with .marrow inside (default: .)\n  --mod-dir <dir>    the mod the agent works on (default: .)\n  --stt <program>    prints what is said in a WAV file (default: hex)\n  --dev              also run `marrow dev` on the mod and show reloads in the game\n"
 
 // The loop's pace. Everything it waits for is a person or a program that takes seconds.
 priv const PACE_MS: i64 = 200i64
@@ -15,8 +15,8 @@ priv const VOICE_BYTES_PER_MS: u64 = 96u64
 pub enum Route {
     /// Run this agent.
     Run { agent: Agent }
-    /// Print it and exit.
-    Print
+    /// Hand it to the agent that started this as its MCP server.
+    Mcp
 }
 
 /// The command line, checked.
@@ -47,7 +47,7 @@ pub fn parse_options(args: Vec<str>) -> Result<Options, str> {
         if a == "--dev" { dev = true
             continue
         }
-        let chosen: Option<Route> = if a == "--next" { .Some(.Print) } else if a == "--" {
+        let chosen: Option<Route> = if a == "--mcp" { .Some(.Mcp) } else if a == "--" {
             let argv: Vec<str> = Vec.new<str>()
             for k in i..args.len() { argv.push(args[k].clone()) }
             i = args.len()
@@ -65,11 +65,11 @@ pub fn parse_options(args: Vec<str>) -> Result<Options, str> {
             }
         }
         if chosen is .Some(_) {
-            if route is .Some(_) { return .Err("pick one of --agent, --next and --") }
+            if route is .Some(_) { return .Err("pick one of --agent, --mcp and --") }
             route = move chosen
         }
     }
-    let .Some(route) = move route else { return .Err("say which agent to use with --agent, --next or --") }
+    let .Some(route) = move route else { return .Err("say which agent to use with --agent, --mcp or --") }
     .Ok(Options { game_dir, mod_dir, stt, dev, route })
 }
 
@@ -84,7 +84,12 @@ priv struct Daemon {
     priv wav_path: str
     // Whether the agent has a conversation to go on with.
     priv met: bool
+    // When the running job started, and when the player last heard of it.
+    priv since: u64
     priv reminded: u64
+    // Only used by `--mcp`: the agent, and a prompt it has not picked up.
+    priv seat: Seat
+    priv inbox: Option<str>
 }
 
 priv fn Daemon.show(d: Daemon, text: str, kind: str) needs { std.sys.Net, std.sys.Stdio } {
@@ -104,11 +109,8 @@ priv fn keep(mut slot: Option<Child>, move c: Child) needs { std.sys.Process } {
 
 priv fn Daemon.launch(mut d: Daemon, argv: Vec<str>, input: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
     match Child.start(argv, d.opts.mod_dir, input) {
-        .Ok { value } => {
-            d.reminded = value.since
-            keep(mut d.child, move value)
-        },
-        .Err { error } => { let _: Option<str> = d.handle(.Ended { ok: false, text: error }) },
+        .Ok { value } => keep(mut d.child, move value),
+        .Err { error } => d.handle(.Ended { ok: false, text: error }),
     }
 }
 
@@ -119,9 +121,13 @@ priv fn Daemon.forget_sound(d: Daemon) needs { std.sys.Fs, std.sys.Stdio } {
     } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("synapsed: could not delete ${d.wav_path}") }
 }
 
-// Returns the prompt when it is to be printed.
-priv fn Daemon.handle(mut d: Daemon, ev: Event) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+priv fn Daemon.handle(mut d: Daemon, ev: Event) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let was: Job = d.job
     let step: Step = d.job.step(ev)
+    if was != d.job {
+        d.since = std.sys.Clock.now()
+        d.reminded = d.since
+    }
     d.show(step.chat, "system")
     d.show(step.bar, "actionbar")
     match step.act {
@@ -129,6 +135,8 @@ priv fn Daemon.handle(mut d: Daemon, ev: Event) -> Option<str> needs { std.sys.C
         .Kill => {
             if d.child.take() is .Some(c) { c.stop() }
             d.forget_sound()
+            d.inbox = .None
+            if d.seat is .Asked { d.seat = .Stopped }
         },
         .Hear => {
             let sound: Vec<u8> = wav(d.voice.view_of())
@@ -140,36 +148,37 @@ priv fn Daemon.handle(mut d: Daemon, ev: Event) -> Option<str> needs { std.sys.C
             d.launch(transcriber(d.opts.stt, d.wav_path), "")
         },
         .Ask { prompt } => match d.opts.route {
-            .Print => return .Some(prompt),
+            .Mcp => d.inbox = .Some(prompt),
             .Run { agent } => d.launch(agent.argv(d.met), brief(prompt)),
         },
     }
-    .None
 }
 
-priv fn Daemon.receive(mut d: Daemon, s: Sent) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+priv fn Daemon.receive(mut d: Daemon, s: Sent) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
     if s.tag == TAG_VOICE {
         if s.data.len() == 0u64 { d.voice.clear() }
         if d.voice.len() + s.data.len() <= MOST_VOICE { d.voice.push_bytes(s.data.view_of()) }
-        return .None
+        return
     }
-    if s.tag == TAG_PROMPT { return d.handle(.Prompt { text: std.text.from_utf8_lossy(s.data.view_of()) }) }
-    if s.tag == TAG_VOICE_END { return d.handle(.Spoke { ms: d.voice.len() / VOICE_BYTES_PER_MS }) }
-    if s.tag == TAG_CANCEL { return d.handle(.Cancel) }
-    if s.tag == TAG_STATUS { return d.handle(.Status) }
-    .None
+    if s.tag == TAG_PROMPT { d.handle(.Prompt { text: std.text.from_utf8_lossy(s.data.view_of()) }) }
+    if s.tag == TAG_VOICE_END { d.handle(.Spoke { ms: d.voice.len() / VOICE_BYTES_PER_MS }) }
+    if s.tag == TAG_CANCEL { d.handle(.Cancel) }
+    if s.tag == TAG_STATUS { d.handle(.Status) }
 }
 
-priv fn Daemon.watch_child(mut d: Daemon) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
-    let .Some(c) = d.child.take() else { return .None }
+// Says that the job still runs, before the last note fades.
+priv fn Daemon.remind(mut d: Daemon) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    let now: u64 = std.sys.Clock.now()
+    if d.job == .Idle || now - d.reminded < REMIND_NS { return }
+    d.reminded = now
+    d.show(if d.inbox is .Some(_) { "§7[synapse] waiting for your agent to listen" } else { busy_line(d.job, (now - d.since) / 1_000_000_000u64) }, "actionbar")
+}
+
+priv fn Daemon.watch_child(mut d: Daemon) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let .Some(c) = d.child.take() else { return }
     let .Some(exit) = c.poll() else {
-        let now: u64 = std.sys.Clock.now()
-        if now - d.reminded >= REMIND_NS {
-            d.reminded = now
-            d.show(busy_line(d.job, (now - c.since) / 1_000_000_000u64), "actionbar")
-        }
         keep(mut d.child, move c)
-        return .None
+        return
     }
     let ev: Event = c.answer(exit)
     c.stop()
@@ -201,32 +210,102 @@ priv fn Daemon.watch_dev(mut d: Daemon) needs { std.sys.Clock, std.sys.Net, std.
     keep(mut d.dev, move c)
 }
 
-priv fn Daemon.turn(mut d: Daemon) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
-    if d.game is .None {
-        d.game = Game.find(d.opts.game_dir)
-        if d.game is .Some(_) {
-            d.voice.clear()
-            std.sys.Stdio.eprintln("synapsed: connected")
-        }
+priv fn Daemon.meet(mut d: Daemon) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    if d.game is .Some(_) { return }
+    d.game = Game.find(d.opts.game_dir)
+    if d.game is .Some(_) {
+        d.voice.clear()
+        std.sys.Stdio.eprintln("synapsed: connected")
     }
+}
+
+priv fn Daemon.turn(mut d: Daemon) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    d.meet()
     let sent: Vec<Sent> = Vec.new<Sent>()
     if d.game.take() is .Some(g) {
         if g.listen(mut sent) { d.game = .Some(move g) } else { std.sys.Stdio.eprintln("synapsed: waiting for the game") }
     }
-    for i in 0u64..sent.len() {
-        if d.receive(sent[i]) is .Some(p) { return .Some(p) }
-    }
+    for i in 0u64..sent.len() { d.receive(sent[i]) }
     d.watch_dev()
     d.watch_child()
+    d.remind()
 }
 
+// `false` when the agent is gone.
+priv fn answer(line: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("${line}\n")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn Daemon.answer_call(mut d: Daemon, call: Call) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    match call {
+        .Quiet => true,
+        .Answer { line } => answer(line),
+        .GaveUp { id } => {
+            if d.seat is .Waiting { id: open, .. } && open == id { d.seat = .Free }
+            true
+        },
+        .Wait { id, seconds } => {
+            // Going back to waiting without a reply still ends the job for the player.
+            if d.seat is .Asked { d.handle(.Ended { ok: true, text: "" }) }
+            d.seat = .Waiting { id: id.clone(), until: std.sys.Clock.now() + seconds * 1_000_000_000u64 }
+            true
+        },
+        .Reply { id, text } => {
+            let stopped: bool = d.seat is .Stopped
+            let owed: bool = d.seat is .Asked
+            d.seat = .Free
+            if stopped { return answer(tool_text(id, "Not shown: the player cancelled this. Leave it, and call wait_for_player.")) }
+            d.meet()
+            let said: str = tidy(text, REPLY_BYTES)
+            if owed { d.handle(.Ended { ok: true, text: said }) } else { d.show("§a[synapse] §f${said}", "system") }
+            answer(tool_text(id, if d.game is .Some(_) { "Shown. Call wait_for_player to keep listening." } else { "Not shown: the game is not running." }))
+        },
+    }
+}
+
+// Gives a waiting agent its prompt, or tells it to ask again.
+priv fn Daemon.deliver(mut d: Daemon) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let .Waiting { id, until } = d.seat else { return true }
+    let to: str = id.clone()
+    if d.inbox.take() is .Some(prompt) {
+        d.seat = .Asked
+        return answer(tool_text(to, "${brief(prompt)}\nAnswer with the reply tool, then call wait_for_player again."))
+    }
+    if std.sys.Clock.now() < until { return true }
+    d.seat = .Free
+    answer(tool_text(to, if d.game is .Some(_) { "The player has not said anything yet. Call wait_for_player again to keep listening." } else { "The game is not running. Call wait_for_player again to wait for it." }))
+}
+
+// Runs until the agent closes its end.
+priv fn Daemon.serve(mut d: Daemon) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let calls: std.sync.Channel<str> = std.sync.Channel.unbounded<str>()
+    defer { std.sync.Channel.release(move calls) }
+    let sink: std.sync.Sink<str> = calls.sink()
+    defer { std.sync.Sink.release(move sink) }
+    scope {
+        let reader = fork { read_calls(sink) }
+        loop {
+            let alive: bool = match calls.recv_timeout(PACE_MS.to_u64() * 1_000_000u64) {
+                .Ok { value } => d.answer_call(parse_call(value)),
+                .Err { error } => error is .Timeout,
+            }
+            if !alive { break }
+            if !(d.seat is .Away) { d.turn() } else { d.watch_dev() }
+            if !d.deliver() { break }
+        }
+        std.tasks.Task.join_ok(move reader)
+    }
+}
 priv fn Daemon.close(move d: Daemon) needs { std.sys.Process } {
     let Daemon { child, dev, .. } = move d
     if move child is .Some(c) { c.stop() }
     if move dev is .Some(c) { c.stop() }
 }
 
-priv fn run() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+priv fn run() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let args: Vec<str> = std.os.args()
     if args.len() == 0u64 || args[0u64] == "-h" || args[0u64] == "--help" {
         std.sys.Stdio.eprintln(USAGE)
@@ -251,22 +330,21 @@ priv fn run() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
     let wav_path: str = std.path.join(std.sys.temp_dir(), "synapse-${std.sys.Process.pid()}.wav")
     let d: Daemon = Daemon {
         opts: move opts, game: .None, job: .Idle, child: .None, dev: move dev,
-        voice: std.bytes.Bytes.new(), wav_path, met: false, reminded: 0u64,
+        voice: std.bytes.Bytes.new(), wav_path, met: false,
+        since: 0u64, reminded: 0u64, seat: .Away, inbox: .None,
     }
     std.sys.Stdio.eprintln("synapsed: waiting for the game")
-    let prompt: Option<str> = .None
-    while prompt is .None {
-        std.sys.Clock.sleep(std.time.millis(PACE_MS))
-        prompt = d.turn()
+    if d.opts.route is .Mcp { d.serve() } else {
+        while true {
+            d.turn()
+            std.sys.Clock.sleep(std.time.millis(PACE_MS))
+        }
     }
     d.close()
-    try {
-        std.sys.Stdio.write_out(brief(prompt ?? ""))?
-        0u8
-    } catch { std.sys.IoError { .. } => 1u8 }
+    0u8
 }
 
 /// Process entry point.
 pub fn main() -> u8 {
-    provide { std.sys.Host } { run() }
+    provide { std.sys.Host, std.tasks.PoolTasks } { run() }
 }

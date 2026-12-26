@@ -1,0 +1,105 @@
+/// An MCP server on stdin and stdout with two tools, so an agent that is already open can listen.
+///
+/// Looking at the game and driving it is `marrow mcp`. This only adds the player.
+namespace synapsed
+
+/// Where the agent on the other end is.
+pub enum Seat {
+    /// It has not used a tool yet. The game is left alone, because agents start every server they know.
+    Away
+    /// It is not waiting and has nothing to do.
+    Free
+    /// It waits until `until`, on `Clock.now`. `id` is the JSON of its request id.
+    Waiting { id: str, until: u64 }
+    /// It has a prompt and owes a reply.
+    Asked
+    /// The player cancelled the prompt it has.
+    Stopped
+}
+
+/// One message from the agent.
+pub enum Call {
+    /// Needs no answer.
+    Quiet
+    /// Fully answered by this line.
+    Answer { line: str }
+    /// `wait_for_player`.
+    Wait { id: str, seconds: u64 }
+    /// `reply`.
+    Reply { id: str, text: str }
+    /// The agent gave up on request `id`.
+    GaveUp { id: str }
+}
+
+// Some agents end a tool call after 60 seconds.
+priv const WAIT_SECONDS: u64 = 50u64
+priv const MOST_WAIT_SECONDS: u64 = 3600u64
+
+priv const HELLO: str = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"synapse\",\"version\":\"0.1.0\"},\"instructions\":\"Lets a player talk to you from inside Minecraft. When the user asks you to listen to the game, call wait_for_player, do what it returns, call reply, and wait again until the user tells you to stop.\"}"
+priv const TOOLS: str = "{\"tools\":[{\"name\":\"wait_for_player\",\"description\":\"Wait for the next thing the player types or says in the game and return it. Returns early with a note when they said nothing; call it again to keep listening.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600,\"description\":\"Longest wait, 50 by default. Ask for more only if your tool calls may run that long.\"}}}},{\"name\":\"reply\",\"description\":\"Show the player your answer in the game chat. One or two short plain sentences, no markdown.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}]}"
+
+/// Reads one line of JSON-RPC.
+pub fn parse_call(line: str) -> Call {
+    let bad: str = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"not a JSON-RPC message\"}}"
+    if line.trim() == "" { return .Quiet }
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(line)
+        let method: str = root.str_or("method", "")?
+        if method == "notifications/cancelled" {
+            return .GaveUp { id: std.text.from_utf8_lossy(root.field("params")?.field("requestId")?.raw()?) }
+        }
+        let .Some(at) = root.get_field("id")? else { return .Quiet }
+        let id: str = std.text.from_utf8_lossy(at.raw()?)
+        if method == "initialize" { return .Answer { line: result(id, HELLO) } }
+        if method == "ping" { return .Answer { line: result(id, "{}") } }
+        if method == "tools/list" { return .Answer { line: result(id, TOOLS) } }
+        if method != "tools/call" { return .Answer { line: refusal(id, -32601i64, "no method ${method}") } }
+        let params: std.json.Cursor = root.field("params")?
+        let tool: str = params.field("name")?.as_str()?
+        let args: Option<std.json.Cursor> = params.get_field("arguments")?
+        if tool == "wait_for_player" {
+            let asked: Option<u64> = if args is .Some(a) { a.opt_u64("seconds")? } else { .None }
+            return .Wait { id, seconds: std.num.max(1u64, std.num.min(asked ?? WAIT_SECONDS, MOST_WAIT_SECONDS)) }
+        }
+        if tool == "reply" {
+            let text: str = if args is .Some(a) { a.str_or("text", "")? } else { "" }
+            if text.trim() == "" { return .Answer { line: refusal(id, -32602i64, "reply needs text") } }
+            return .Reply { id, text }
+        }
+        .Answer { line: refusal(id, -32602i64, "no tool ${tool}") }
+    } catch { std.json.Bad { .. } => .Answer { line: bad } }
+}
+
+priv fn result(id: str, body: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${body}}" }
+
+priv fn refusal(id: str, code: i64, why: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":")
+    std.json.push_str(mut b, why)
+    b.push_str("}}")
+    b.into_str_lossy()
+}
+
+/// A tool's answer.
+pub fn tool_text(id: str, text: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut b, text)
+    b.push_str("}],\"isError\":false}")
+    result(id, b.into_str_lossy())
+}
+
+/// Sends each line of stdin to `calls` until it ends, then closes it.
+pub fn read_calls(calls: std.sync.Sink<str>) needs { std.sys.Stdio } {
+    let held: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = try { std.sys.Stdio.read_in(mut held)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        while std.bytes.find_byte_opt(held.view_of(), 10u8) is .Some(end) {
+            let line: str = std.text.from_utf8_lossy(held.view_of()[0u64..end])
+            held.consume(end + 1u64)
+            if calls.send(line) is .Err { return }
+        }
+    }
+    calls.close()
+}

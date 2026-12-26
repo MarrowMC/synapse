@@ -2,6 +2,6 @@
 Package {
     name: "synapsed"
     entry: "synapsed.main"
-    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock]
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler]
     deps: []
 }

@@ -108,7 +108,7 @@ test "options need exactly one route" {
     assert agent.argv(true).len() == 2u64
 
     assert parse_options(["--mod-dir", "."]) is .Err
-    assert parse_options(["--agent", "claude", "--next"]) is .Err
+    assert parse_options(["--agent", "claude", "--mcp"]) is .Err
     assert parse_options(["--agent"]) is .Err
     assert parse_options(["--agent", "bogus"]) is .Err
 }
@@ -131,4 +131,23 @@ test "wav header states the real length and rate" {
     assert std.bytes.eq(file.view_of()[24u64..32u64], rates)
     assert std.bytes.eq(file.view_of()[36u64..40u64], "data") && file[40u64] == 4u8
     assert file[47u64] == 4u8
+}
+
+test "agent messages become calls, and bad ones get an answer" {
+    let .Wait { id, seconds } = parse_call("{\"jsonrpc\":\"2.0\",\"id\":\"a1\",\"method\":\"tools/call\",\"params\":{\"name\":\"wait_for_player\"}}") else { assert false; return }
+    assert id == "\"a1\"" && seconds == 50u64
+    assert parse_call("{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_for_player\",\"arguments\":{\"seconds\":999999}}}") is .Wait { seconds: 3600u64, .. }
+
+    let .Reply { text, .. } = parse_call("{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"reply\",\"arguments\":{\"text\":\"it \\\"glows\\\"\"}}}") else { assert false; return }
+    assert text == "it \"glows\""
+    let .GaveUp { id: gone } = parse_call("{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"a1\"}}") else { assert false; return }
+    assert gone == id
+
+    assert parse_call("{\"method\":\"notifications/initialized\"}") is .Quiet
+    let bad: Vec<str> = ["{\"id\":4,", "{\"id\":4,\"method\":\"resources/list\"}", "{\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"reply\",\"arguments\":{}}}"]
+    for i in 0u64..bad.len() {
+        let .Answer { line } = parse_call(bad[i]) else { assert false; return }
+        assert line.contains("\"error\"")
+    }
+    assert tool_text("7", "a \"b\"\n") == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"a \\\"b\\\"\\n\"}],\"isError\":false}}"
 }

@@ -33,6 +33,7 @@ Marrow keeps the last 1 MiB of events, about 11 seconds of voice, so `synapsed` 
 | `agent.blood` | The command line of each agent, and trimming output to one chat line |
 | `child.blood` | A program that runs without blocking the loop |
 | `game.blood` | Marrow's control server and the WAV header |
+| `mcp.blood` | The MCP messages of `--mcp` |
 | `main.blood` | Options and the loop |
 
 Choices worth knowing:
@@ -42,6 +43,7 @@ Choices worth knowing:
 - **An answer does not wait for helpers.** An agent may leave a process behind that holds its output open. The answer is shown when the agent itself ends.
 - **No time limit.** Agents may work for minutes. The player sees the seconds count and can cancel.
 - **Agent output is untrusted.** Escape codes and Minecraft formatting are removed before it reaches chat.
+- **The MCP server only adds the player.** `marrow mcp` already looks at the game and drives it. `--mcp` leaves the game alone until the agent first uses a tool, because agents start every server they know, and keeps a prompt when the agent gives up on a call.
 - **Speech to text is a command, not a protocol.** Hex also has a local HTTP service that keeps its model loaded, which would be faster, but a command fits every transcriber.
 
 ## Marrow's Mod Workbench

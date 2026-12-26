@@ -12,8 +12,6 @@ pub struct Child {
     /// What it wrote to stdout.
     pub out: std.bytes.Bytes
     priv err: std.bytes.Bytes
-    /// When it started, on `Clock.now`.
-    pub since: u64
 }
 
 /// The command for `argv`. npm installs agents on Windows as `.cmd` files, which only `cmd.exe`
@@ -36,7 +34,7 @@ pub fn command_for(program: str, argv: Vec<str>) -> Result<std.sys.Command, str>
 }
 
 /// Starts `argv` in `cwd` with `input` on its stdin.
-pub fn Child.start(argv: Vec<str>, cwd: str, input: str) -> Result<Child, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn Child.start(argv: Vec<str>, cwd: str, input: str) -> Result<Child, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Some(program) = std.sys.which(argv[0u64], .AllowScripts) else { return .Err("'${argv[0u64]}' is not installed or not on PATH") }
     let cmd: std.sys.Command = command_for(program, argv)?
     cmd.cwd = cwd.clone()
@@ -49,7 +47,7 @@ pub fn Child.start(argv: Vec<str>, cwd: str, input: str) -> Result<Child, str> n
     let err: std.bytes.Bytes = std.bytes.Bytes.new()
     try { std.sys.IoChild.write_all(mut io, input)? } catch { std.sys.IoError { .. } => err.push_str("it did not read the prompt. ") }
     std.sys.IoChild.close_stdin(mut io)
-    .Ok(Child { io: move io, out: std.bytes.Bytes.new(), err: move err, since: std.sys.Clock.now() })
+    .Ok(Child { io: move io, out: std.bytes.Bytes.new(), err: move err })
 }
 
 /// Takes what it printed. Returns how it ended, or `.None` while it runs.
