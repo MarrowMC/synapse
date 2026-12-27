@@ -43,7 +43,7 @@ Choices worth knowing:
 - **An answer does not wait for helpers.** An agent may leave a process behind that holds its output open. The answer is shown when the agent itself ends.
 - **No time limit.** Agents may work for minutes. The player sees the seconds count and can cancel.
 - **Agent output is untrusted.** Escape codes and Minecraft formatting are removed before it reaches chat.
-- **The MCP server only adds the player.** `marrow mcp` already looks at the game and drives it. `--mcp` leaves the game alone until the agent first uses a tool, because agents start every server they know, and keeps a prompt when the agent gives up on a call.
+- **The MCP server only adds the player.** `marrow mcp` already looks at the game and drives it. Prompts are pushed over MCP Events (`events/stream`, event `player.prompt`), which Claude Code and OpenCode both know. `wait_for_player` is for agents without it. Claude Code's own channels are not used: they need a development flag and do not work beside events. `--mcp` leaves the game alone until the agent first uses a tool, because agents start every server they know, and keeps a prompt when the agent gives up on a call.
 - **Speech to text is a command, not a protocol.** Hex also has a local HTTP service that keeps its model loaded, which would be faster, but a command fits every transcriber.
 
 ## Marrow's Mod Workbench

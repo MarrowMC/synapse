@@ -151,5 +151,17 @@ test "agent messages become calls, and bad ones get an answer" {
         let .Answer { line } = parse_call(bad[i]) else { assert false; return }
         assert line.contains("\"error\"")
     }
-    assert tool_text("7", "a \"b\"\n") == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"a \\\"b\\\"\\n\"}],\"isError\":false}}"
+    assert tool_text("7", "a \"b\"\n") == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":\"a \\\"b\\\"\\n\"}],\"isError\":false}}"
+}
+
+test "an agent that knows events can subscribe, and only to what exists" {
+    let .Answer { line: hello } = parse_call("{\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}") else { assert false; return }
+    assert hello.contains("\"supportedVersions\":[\"2026-07-28\"]") && hello.contains("io.modelcontextprotocol/events")
+    let .Answer { line: newer } = parse_call("{\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2099-01-01\"}}}") else { assert false; return }
+    assert newer.contains("-32022") && newer.contains("\"requested\":\"2099-01-01\"")
+
+    assert parse_call("{\"id\":\"s\",\"method\":\"events/stream\",\"params\":{\"name\":\"player.prompt\",\"cursor\":null}}") is .Subscribe { .. }
+    let .Answer { line: unknown } = parse_call("{\"id\":2,\"method\":\"events/stream\",\"params\":{\"name\":\"player.died\"}}") else { assert false; return }
+    assert unknown.contains("-32023")
+    assert event_line("\"s\"", "event", prompt_fields("9", "2026-12-27T10:00:00Z", "a \"b\"", false)) == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/event\",\"params\":{\"eventId\":\"9\",\"name\":\"player.prompt\",\"timestamp\":\"2026-12-27T10:00:00Z\",\"data\":{\"cancelled_previous\":false,\"text\":\"a \\\"b\\\"\"},\"cursor\":null,\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":\"s\"}}}"
 }

@@ -5,7 +5,7 @@ Talk to your coding agent from inside Minecraft. Type `/ai make the fog warmer`,
 It is two small parts:
 
 - **The mod** (119 KiB) passes on what you type or say. With the key up, a tick is one key check and no allocation.
-- **`synapsed`** (766 KiB) runs beside the game, starts your agent and sends its answer back. Nothing slow happens inside the game.
+- **`synapsed`** (780 KiB) runs beside the game, starts your agent and sends its answer back. Nothing slow happens inside the game.
 
 ## Set up
 
@@ -65,9 +65,17 @@ Add Synapse to any agent that knows MCP, in place of step 3:
 }
 ```
 
-Then tell it: "listen to the game". It gets two tools, `wait_for_player` and `reply`. The second server is Marrow's own and optional: with it the agent can also see and drive the game.
+The second server is Marrow's own and optional: with it the agent can also see and drive the game. Then:
 
-An agent cannot be woken up over MCP, so it has to keep listening, and every quiet minute costs a small model turn. `--agent` costs nothing while you play. Let one agent listen at a time. `/ai cancel` drops the request, but only the agent itself can stop its work.
+| | |
+| --- | --- |
+| Claude Code 2.1.345+ | Start it with `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1` set, say "subscribe to player.prompt" and approve it |
+| OpenCode 2 | Say "make an automation in this session that runs on the player.prompt event of synapse, does what the text asks and answers with its reply tool" |
+| Others, such as Codex | Say "listen to the game" |
+
+The first two use [MCP Events](https://modelcontextprotocol.io/extensions/events/overview): the agent sleeps until you say something, and waiting costs nothing. It is a beta standard, and Claude Code pauses after 20 answers until you type something in its own window. Agents without events keep asking instead, which costs a small model turn every quiet minute.
+
+Let one agent listen at a time. `/ai cancel` drops the request, but only the agent itself can stop its work.
 
 ## Voice
 

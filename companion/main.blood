@@ -93,6 +93,9 @@ priv struct Daemon {
     // Only used by `--mcp`: the agent, and a prompt it has not picked up.
     priv seat: Seat
     priv inbox: Option<str>
+    // Its open `player.prompt` subscription, and when it last heard from us there.
+    priv stream: Option<str>
+    priv beat: u64
 }
 
 priv fn Daemon.show(d: Daemon, text: str, kind: str) needs { std.sys.Net, std.sys.Stdio } {
@@ -263,7 +266,14 @@ priv fn Daemon.answer_call(mut d: Daemon, call: Call) -> bool needs { std.sys.Cl
         .Answer { line } => answer(line),
         .GaveUp { id } => {
             if d.seat is .Waiting { id: open, .. } && open == id { d.seat = .Free }
+            if d.stream is .Some(open) && open == id { d.stream = .None }
             true
+        },
+        .Subscribe { id } => {
+            if d.stream is .Some(_) { return answer(refusal(id, -32025i64, "one subscription at a time")) }
+            d.stream = .Some(id.clone())
+            if d.seat is .Away { d.seat = .Free }
+            d.push(id, "active", "\"truncated\":false,\"heartbeatMs\":${HEARTBEAT_MS},")
         },
         .Wait { id, seconds } => {
             // Going back to waiting without a reply still ends the job for the player.
@@ -275,18 +285,36 @@ priv fn Daemon.answer_call(mut d: Daemon, call: Call) -> bool needs { std.sys.Cl
             let stopped: bool = d.seat is .Stopped
             let owed: bool = d.seat is .Asked
             d.seat = .Free
-            if stopped { return answer(tool_text(id, "Not shown: the player cancelled this. Leave it, and call wait_for_player.")) }
+            if stopped { return answer(tool_text(id, "Not shown: the player cancelled this. Leave it. ${d.next_step()}")) }
             d.meet()
             let said: str = tidy(text, REPLY_BYTES)
             if owed { d.handle(.Ended { ok: true, text: said }) } else { d.show("§a[synapse] §f${said}", "system") }
-            answer(tool_text(id, if d.game is .Some(_) { "Shown. Call wait_for_player to keep listening." } else { "Not shown: the game is not running." }))
+            answer(tool_text(id, if d.game is .Some(_) { "Shown. ${d.next_step()}" } else { "Not shown: the game is not running." }))
         },
     }
 }
 
-// Gives a waiting agent its prompt, or tells it to ask again.
+priv fn Daemon.next_step(d: Daemon) -> str {
+    if d.stream is .Some(_) { "The next request arrives as an event." } else { "Call wait_for_player to keep listening." }
+}
+
+priv fn Daemon.push(mut d: Daemon, id: str, kind: str, fields: str) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    d.beat = std.sys.Clock.now()
+    answer(event_line(id, kind, fields))
+}
+
+// Gives the agent its prompt: as an event when it subscribed, else as the answer it waits for.
 priv fn Daemon.deliver(mut d: Daemon) -> bool needs { std.sys.Clock, std.sys.Stdio } {
-    let .Waiting { id, until } = d.seat else { return true }
+    let .Waiting { id, until } = d.seat else {
+        let .Some(open) = d.stream else { return true }
+        let to: str = open.clone()
+        if d.inbox.take() is .Some(prompt) {
+            let cancelled: bool = d.seat is .Stopped
+            d.seat = .Asked
+            return d.push(to, "event", prompt_fields("${std.time.wall_ns()}", std.time.format_rfc3339(std.sys.Clock.wall()), prompt, cancelled))
+        }
+        return std.sys.Clock.now() - d.beat < HEARTBEAT_MS * 1_000_000u64 || d.push(to, "heartbeat", "")
+    }
     let to: str = id.clone()
     if d.inbox.take() is .Some(prompt) {
         d.seat = .Asked
@@ -317,6 +345,7 @@ priv fn Daemon.serve(mut d: Daemon) needs { std.sys.Clock, std.sys.Env, std.sys.
         std.tasks.Task.join_ok(move reader)
     }
 }
+
 priv fn Daemon.close(move d: Daemon) needs { std.sys.Process } {
     let Daemon { child, dev, .. } = move d
     if move child is .Some(c) { c.stop() }
@@ -350,6 +379,7 @@ priv fn run() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
         opts: move opts, game: .None, job: .Idle, child: .None, dev: move dev,
         voice: std.bytes.Bytes.new(), wav_path, met: false,
         since: 0u64, reminded: 0u64, building: false, seat: .Away, inbox: .None,
+        stream: .None, beat: 0u64,
     }
     std.sys.Stdio.eprintln("synapsed: waiting for the game")
     if d.opts.route is .Mcp { d.serve() } else {

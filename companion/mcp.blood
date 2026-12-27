@@ -1,4 +1,7 @@
-/// An MCP server on stdin and stdout with two tools, so an agent that is already open can listen.
+/// An MCP server on stdin and stdout, so an agent that is already open can listen to the player.
+///
+/// An agent that knows MCP Events subscribes to `player.prompt` and is woken by it, so waiting costs
+/// nothing. Any other agent calls `wait_for_player`. Both answer with `reply`.
 ///
 /// Looking at the game and driving it is `marrow mcp`. This only adds the player.
 namespace synapsed
@@ -23,11 +26,13 @@ pub enum Call {
     Quiet
     /// Fully answered by this line.
     Answer { line: str }
+    /// `events/stream` for `player.prompt`. Prompts go there until the agent cancels it.
+    Subscribe { id: str }
     /// `wait_for_player`.
     Wait { id: str, seconds: u64 }
     /// `reply`.
     Reply { id: str, text: str }
-    /// The agent gave up on request `id`.
+    /// The agent gave up on request `id`, or ended that subscription.
     GaveUp { id: str }
 }
 
@@ -35,9 +40,16 @@ pub enum Call {
 priv const WAIT_SECONDS: u64 = 50u64
 priv const MOST_WAIT_SECONDS: u64 = 3600u64
 
-priv const HELLO: str = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"synapse\",\"version\":\"0.1.0\"},\"instructions\":\"Lets a player talk to you from inside Minecraft. When the user asks you to listen to the game, call wait_for_player, do what it returns, call reply, and wait again until the user tells you to stop.\"}"
-priv const TOOLS: str = "{\"tools\":[{\"name\":\"wait_for_player\",\"description\":\"Wait for the next thing the player types or says in the game and return it. Returns early with a note when they said nothing; call it again to keep listening.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600,\"description\":\"Longest wait, 50 by default. Ask for more only if your tool calls may run that long.\"}}}},{\"name\":\"reply\",\"description\":\"Show the player your answer in the game chat. One or two short plain sentences, no markdown.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}]}"
+/// The longest silence on a subscription.
+pub const HEARTBEAT_MS: u64 = 30_000u64
 
+// The revision MCP Events needs. Agents that ask with `initialize` instead get the older one.
+priv const REVISION: str = "2026-07-28"
+priv const EVENT: str = "player.prompt"
+priv const ABOUT: str = "\"instructions\":\"Lets a player talk to you from inside Minecraft. When the user asks you to listen to the game, subscribe to the player.prompt event if you can. Otherwise call wait_for_player, and call it again after every reply until the user tells you to stop. Do what the player asks, then answer with the reply tool.\""
+priv const SERVER: str = "{\"name\":\"synapse\",\"version\":\"0.1.0\"}"
+priv const TOOLS: str = "{\"resultType\":\"complete\",\"ttlMs\":3600000,\"cacheScope\":\"public\",\"tools\":[{\"name\":\"wait_for_player\",\"description\":\"Wait for the next thing the player types or says in the game and return it. Not needed while subscribed to player.prompt. Returns early with a note when they said nothing; call it again to keep listening.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600,\"description\":\"Longest wait, 50 by default. Ask for more only if your tool calls may run that long.\"}}}},{\"name\":\"reply\",\"description\":\"Show the player your answer in the game chat. One or two short plain sentences, no markdown.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}]}"
+priv const EVENTS: str = "{\"resultType\":\"complete\",\"events\":[{\"name\":\"${EVENT}\",\"title\":\"The player asks for something\",\"description\":\"The player typed or said a request in the running game, for the Marrow mod they are testing. Do it, then answer with the reply tool. The mod reloads live when its files are saved.\",\"delivery\":[\"push\"],\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"payloadSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"What the player asked for\"},\"cancelled_previous\":{\"type\":\"boolean\",\"description\":\"The player cancelled their last request. Stop working on it.\"}},\"required\":[\"text\",\"cancelled_previous\"]}}]}"
 /// Reads one line of JSON-RPC.
 pub fn parse_call(line: str) -> Call {
     let bad: str = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"not a JSON-RPC message\"}}"
@@ -50,7 +62,16 @@ pub fn parse_call(line: str) -> Call {
         }
         let .Some(at) = root.get_field("id")? else { return .Quiet }
         let id: str = std.text.from_utf8_lossy(at.raw()?)
-        if method == "initialize" { return .Answer { line: result(id, HELLO) } }
+        if method == "initialize" { return .Answer { line: result(id, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":${SERVER},${ABOUT}}") } }
+        if revision(root)? is .Some(asked) && asked != REVISION { return .Answer { line: wrong_revision(id, asked) } }
+        if method == "server/discover" {
+            return .Answer { line: result(id, "{\"resultType\":\"complete\",\"supportedVersions\":[\"${REVISION}\"],\"capabilities\":{\"tools\":{},\"extensions\":{\"io.modelcontextprotocol/events\":{}}},\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${SERVER}},${ABOUT},\"ttlMs\":3600000,\"cacheScope\":\"public\"}") }
+        }
+        if method == "events/list" { return .Answer { line: result(id, EVENTS) } }
+        if method == "events/stream" {
+            let event: str = root.field("params")?.str_or("name", "")?
+            return if event == EVENT { .Subscribe { id } } else { .Answer { line: refusal(id, -32023i64, "no event ${event}") } }
+        }
         if method == "ping" { return .Answer { line: result(id, "{}") } }
         if method == "tools/list" { return .Answer { line: result(id, TOOLS) } }
         if method != "tools/call" { return .Answer { line: refusal(id, -32601i64, "no method ${method}") } }
@@ -70,9 +91,40 @@ pub fn parse_call(line: str) -> Call {
     } catch { std.json.Bad { .. } => .Answer { line: bad } }
 }
 
+// The protocol revision a request declares. Older agents declare none.
+priv fn revision(root: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let .Some(params) = root.get_field("params")? else { return .None }
+    let .Some(meta) = params.get_field("_meta")? else { return .None }
+    meta.opt_str("io.modelcontextprotocol/protocolVersion")?
+}
+
+priv fn wrong_revision(id: str, asked: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\",\"data\":{\"supported\":[\"${REVISION}\"],\"requested\":")
+    std.json.push_str(mut b, asked)
+    b.push_str("}}}")
+    b.into_str_lossy()
+}
+
+/// A message on subscription `id`: `active`, `heartbeat` or `event`. `fields` is JSON members, each
+/// followed by a comma.
+pub fn event_line(id: str, kind: str, fields: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/${kind}\",\"params\":{${fields}\"cursor\":null,\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":${id}}}}"
+}
+
+/// The members of a `player.prompt` event. `event_id` is never used twice.
+pub fn prompt_fields(event_id: str, at: str, text: str, cancelled: bool) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("\"eventId\":\"${event_id}\",\"name\":\"${EVENT}\",\"timestamp\":\"${at}\",\"data\":{\"cancelled_previous\":${cancelled},\"text\":")
+    std.json.push_str(mut b, text)
+    b.push_str("},")
+    b.into_str_lossy()
+}
+
 priv fn result(id: str, body: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${body}}" }
 
-priv fn refusal(id: str, code: i64, why: str) -> str {
+/// A refused request.
+pub fn refusal(id: str, code: i64, why: str) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str("{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":")
     std.json.push_str(mut b, why)
@@ -83,7 +135,7 @@ priv fn refusal(id: str, code: i64, why: str) -> str {
 /// A tool's answer.
 pub fn tool_text(id: str, text: str) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    b.push_str("{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":")
     std.json.push_str(mut b, text)
     b.push_str("}],\"isError\":false}")
     result(id, b.into_str_lossy())
