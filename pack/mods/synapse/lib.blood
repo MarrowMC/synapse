@@ -634,8 +634,8 @@ pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui } {
     })
 }
 
-/// Renders either the interactive Synapse Studio overlay or the live Echo HUD Dock.
-pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Net } {
+/// Renders either the right-docked spatial Synapse Workbench or the minimalist Echo HUD dock.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.WorldRead, marrow.Net } {
     with_client_state(|mut m: Synapse| {
         m.pull_config()
         if m.ui.open {
@@ -670,6 +670,10 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Net } {
                 },
                 .ResetStage { id } => m.stage_reset(id),
                 .ClearStage { id } => m.stage_clear(id),
+                .SetEnv { mode } => {
+                    let _: bool = emit_agent(TAG_STAGE_OP, "stage_env|${mode}", true)
+                    bar("§a[synapses] §fenvironment: ${mode}")
+                },
                 .BuildPreset { key, rot } => {
                     m.build_preset(key, rot)
                     m.ui.open = false
