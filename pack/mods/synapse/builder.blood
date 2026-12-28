@@ -1,0 +1,799 @@
+/// Dedicated Mega-Structure Builder module for Synapse.
+///
+/// Compiles architectural presets and agent-authored declarative build specs into
+/// validated Echo Blueprints and chunked, tick-paced `WorldWrite` operations so
+/// large buildings construct smoothly with zero frame-time stalls.
+namespace synapse
+
+/// Maximum scattered blocks placed per server tick to keep frame time smooth.
+pub const BUILD_BLOCKS_PER_TICK: u64 = 4096u64
+/// Maximum `fill_box` primitives dispatched per server tick.
+pub const BUILD_BOXES_PER_TICK: u64 = 6u64
+/// Hard safety limit on any single primitive span along an axis.
+pub const BUILD_MAX_SPAN: i32 = 96i32
+
+/// Declarative architectural primitive executed by the Builder engine.
+pub enum BuildOp {
+    /// Solid inclusive box `[x0..=x1] x [y0..=y1] x [z0..=z1]`.
+    Box { x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, block: str }
+    /// Hollow 6-face shell around `[x0..=x1] x [y0..=y1] x [z0..=z1]`.
+    Hollow { x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, block: str }
+    /// Four vertical perimeter walls around `[x0..=x1] x [y0..=y1] x [z0..=z1]`.
+    Walls { x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, block: str }
+    /// Solid or hollow vertical cylinder centered at `(cx, y0, cz)`.
+    Cylinder { cx: i32, y0: i32, cz: i32, radius: i32, height: i32, hollow: bool, block: str }
+    /// Solid or hollow upper hemisphere dome centered at `(cx, y0, cz)`.
+    Dome { cx: i32, y0: i32, cz: i32, radius: i32, hollow: bool, block: str }
+    /// Semicircular archway spanning `2 * radius + 1` blocks.
+    Arch { cx: i32, y0: i32, cz: i32, radius: i32, depth: i32, axis_x: bool, block: str }
+    /// Pitched gable roof rising `height` blocks over `[x0..=x1] x [z0..=z1]`.
+    Roof { x0: i32, y0: i32, z0: i32, x1: i32, z1: i32, height: i32, axis_x: bool, block: str }
+    /// Repeating floor or ceiling grid lines at interval `step`.
+    Grid { x0: i32, y: i32, z0: i32, x1: i32, z1: i32, step: i32, block: str }
+    /// Repeating vertical pillars across `[x0..=x1] x [z0..=z1]` every `step` blocks.
+    Pillars { x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, step: i32, block: str }
+    /// Ascending staircase of `steps` steps along `(dx, dz)`.
+    Stairs { x: i32, y: i32, z: i32, steps: i32, dx: i32, dz: i32, width: i32, block: str }
+    /// Spawn a scene prop or actor entity at local `(x, y, z)`.
+    Prop { x: i32, y: i32, z: i32, entity_id: str, snbt: str }
+}
+
+/// Summary metadata for a built-in mega-structure preset (also backed by `echo.Blueprint`).
+pub struct PresetInfo {
+    /// CLI/MCP key (`"citadel"`, `"pavilion"`, etc.).
+    pub key: str
+    /// Display title in Synapse Studio.
+    pub title: str
+    /// Short architectural description.
+    pub summary: str
+    /// Local footprint width (X).
+    pub width: i32
+    /// Local height (Y).
+    pub height: i32
+    /// Local footprint depth (Z).
+    pub depth: i32
+    /// Approximate block count.
+    pub est_blocks: u64
+}
+
+/// Returns all 8 built-in mega-structure presets.
+pub fn builder_presets() -> Vec<PresetInfo> {
+    let list: Vec<PresetInfo> = Vec.new<PresetInfo>()
+    list.push(PresetInfo { key: "citadel", title: "Grand Citadel", summary: "Curtain walls, 4 corner towers, arched gate & central keep", width: 25i32, height: 22i32, depth: 25i32, est_blocks: 5400u64 })
+    list.push(PresetInfo { key: "pavilion", title: "Glass Pavilion", summary: "Modern quartz & glass hall with reflecting pool & canopy", width: 23i32, height: 12i32, depth: 23i32, est_blocks: 3100u64 })
+    list.push(PresetInfo { key: "watchtower", title: "Beacon Tower", summary: "34-block buttressed stone watchtower with sky beacon crown", width: 13i32, height: 34i32, depth: 13i32, est_blocks: 2600u64 })
+    list.push(PresetInfo { key: "bridge", title: "Viaduct Bridge", summary: "Triple-arch stone bridge with cobbled deck & lamp posts", width: 35i32, height: 12i32, depth: 11i32, est_blocks: 2900u64 })
+    list.push(PresetInfo { key: "dome", title: "Observatory Dome", summary: "Geodesic glass & copper hemisphere on deepslate plinth", width: 23i32, height: 15i32, depth: 23i32, est_blocks: 2400u64 })
+    list.push(PresetInfo { key: "hall", title: "Great Test Hall", summary: "Cathedral-scale vaulted hall with colonnade & light truss", width: 29i32, height: 16i32, depth: 19i32, est_blocks: 4200u64 })
+    list.push(PresetInfo { key: "lab", title: "Mod Test Lab", summary: "Deepslate & iron lab with panoramic bays & central bench", width: 23i32, height: 12i32, depth: 23i32, est_blocks: 3300u64 })
+    list.push(PresetInfo { key: "film_set", title: "Cinema Street Set", summary: "Twin storefront facades, cobbled avenue & lighting gantry", width: 29i32, height: 16i32, depth: 23i32, est_blocks: 3900u64 })
+    list
+}
+
+/// Finds preset metadata by key.
+pub fn find_preset_info(key: str) -> Option<PresetInfo> {
+    let k: str = ascii_lower(key.trim())
+    let all: Vec<PresetInfo> = builder_presets()
+    for i in 0u64..all.len() {
+        if all[i].key == k {
+            return .Some(PresetInfo {
+                key: all[i].key.clone(),
+                title: all[i].title.clone(),
+                summary: all[i].summary.clone(),
+                width: all[i].width,
+                height: all[i].height,
+                depth: all[i].depth,
+                est_blocks: all[i].est_blocks,
+            })
+        }
+    }
+    .None
+}
+
+/// Generates the architectural `BuildOp` list for any named mega-structure preset.
+pub fn preset_ops(key: str) -> Option<(PresetInfo, Vec<BuildOp>)> {
+    let .Some(info) = find_preset_info(key) else { return .None }
+    let ops: Vec<BuildOp> = Vec.new<BuildOp>()
+    if info.key == "citadel" {
+        // Raised foundation & courtyard.
+        ops.push(.Box { x0: 0i32, y0: 0i32, z0: 0i32, x1: 24i32, y1: 0i32, z1: 24i32, block: "minecraft:polished_deepslate" })
+        ops.push(.Box { x0: 2i32, y0: 0i32, z0: 2i32, x1: 22i32, y1: 0i32, z1: 22i32, block: "minecraft:stone_bricks" })
+        // Outer curtain walls + battlements.
+        ops.push(.Walls { x0: 1i32, y0: 1i32, z0: 1i32, x1: 23i32, y1: 8i32, z1: 23i32, block: "minecraft:stone_bricks" })
+        ops.push(.Walls { x0: 1i32, y0: 9i32, z0: 1i32, x1: 23i32, y1: 9i32, z1: 23i32, block: "minecraft:deepslate_bricks" })
+        ops.push(.Grid { x0: 1i32, y: 10i32, z0: 1i32, x1: 23i32, z1: 23i32, step: 2i32, block: "minecraft:stone_bricks" })
+        ops.push(.Box { x0: 2i32, y0: 10i32, z0: 2i32, x1: 22i32, y1: 10i32, z1: 22i32, block: "minecraft:air" })
+        // 4 corner watchtowers with beacon lanterns.
+        for (tx, tz) in [(0i32, 0i32), (20i32, 0i32), (0i32, 20i32), (20i32, 20i32)] {
+            ops.push(.Hollow { x0: tx, y0: 1i32, z0: tz, x1: tx + 4i32, y1: 14i32, z1: tz + 4i32, block: "minecraft:deepslate_bricks" })
+            ops.push(.Walls { x0: tx, y0: 15i32, z0: tz, x1: tx + 4i32, y1: 15i32, z1: tz + 4i32, block: "minecraft:stone_brick_slab" })
+            ops.push(.Box { x0: tx + 2i32, y0: 15i32, z0: tz + 2i32, x1: tx + 2i32, y1: 16i32, z1: tz + 2i32, block: "minecraft:sea_lantern" })
+        }
+        // South gatehouse archway & courtyard road.
+        ops.push(.Box { x0: 10i32, y0: 1i32, z0: 22i32, x1: 14i32, y1: 6i32, z1: 24i32, block: "minecraft:air" })
+        ops.push(.Arch { cx: 12i32, y0: 4i32, cz: 23i32, radius: 3i32, depth: 2i32, axis_x: true, block: "minecraft:chiseled_deepslate" })
+        ops.push(.Box { x0: 11i32, y0: 0i32, z0: 15i32, x1: 13i32, y1: 0i32, z1: 24i32, block: "minecraft:cobblestone" })
+        // Central 3-story keep with tall cyan glass windows & pitched roof.
+        ops.push(.Hollow { x0: 7i32, y0: 1i32, z0: 6i32, x1: 17i32, y1: 16i32, z1: 16i32, block: "minecraft:stone_bricks" })
+        ops.push(.Box { x0: 8i32, y0: 6i32, z0: 7i32, x1: 16i32, y1: 6i32, z1: 15i32, block: "minecraft:spruce_planks" })
+        ops.push(.Box { x0: 8i32, y0: 11i32, z0: 7i32, x1: 16i32, y1: 11i32, z1: 15i32, block: "minecraft:spruce_planks" })
+        ops.push(.Box { x0: 11i32, y0: 1i32, z0: 16i32, x1: 13i32, y1: 4i32, z1: 16i32, block: "minecraft:air" })
+        ops.push(.Box { x0: 10i32, y0: 8i32, z0: 16i32, x1: 14i32, y1: 14i32, z1: 16i32, block: "minecraft:cyan_stained_glass" })
+        ops.push(.Box { x0: 10i32, y0: 8i32, z0: 6i32, x1: 14i32, y1: 14i32, z1: 6i32, block: "minecraft:cyan_stained_glass" })
+        ops.push(.Roof { x0: 6i32, y0: 17i32, z0: 5i32, x1: 18i32, z1: 17i32, height: 5i32, axis_x: true, block: "minecraft:deepslate_tile_slab" })
+        ops.push(.Box { x0: 12i32, y0: 15i32, z0: 11i32, x1: 12i32, y1: 15i32, z1: 11i32, block: "minecraft:sea_lantern" })
+    } else if info.key == "pavilion" {
+        // Reflecting pool & stepped quartz plinth.
+        ops.push(.Box { x0: 0i32, y0: 0i32, z0: 0i32, x1: 22i32, y1: 0i32, z1: 22i32, block: "minecraft:smooth_quartz" })
+        ops.push(.Box { x0: 1i32, y0: 0i32, z0: 1i32, x1: 21i32, y1: 0i32, z1: 21i32, block: "minecraft:water" })
+        ops.push(.Box { x0: 3i32, y0: 0i32, z0: 3i32, x1: 19i32, y1: 1i32, z1: 19i32, block: "minecraft:smooth_quartz" })
+        ops.push(.Box { x0: 9i32, y0: 0i32, z0: 19i32, x1: 13i32, y1: 0i32, z1: 22i32, block: "minecraft:polished_deepslate" })
+        // Double-height glass walls & dark oak structural colonnade.
+        ops.push(.Walls { x0: 5i32, y0: 2i32, z0: 5i32, x1: 17i32, y1: 8i32, z1: 17i32, block: "minecraft:glass" })
+        ops.push(.Box { x0: 9i32, y0: 2i32, z0: 17i32, x1: 13i32, y1: 5i32, z1: 17i32, block: "minecraft:air" })
+        ops.push(.Pillars { x0: 4i32, y0: 2i32, z0: 4i32, x1: 18i32, y1: 9i32, z1: 18i32, step: 7i32, block: "minecraft:dark_oak_log" })
+        // Floating cantilevered canopy with recessed sea-lantern strips.
+        ops.push(.Box { x0: 1i32, y0: 9i32, z0: 1i32, x1: 21i32, y1: 10i32, z1: 21i32, block: "minecraft:smooth_quartz" })
+        ops.push(.Walls { x0: 2i32, y0: 9i32, z0: 2i32, x1: 20i32, y1: 9i32, z1: 20i32, block: "minecraft:sea_lantern" })
+        ops.push(.Box { x0: 6i32, y0: 11i32, z0: 6i32, x1: 16i32, y1: 11i32, z1: 16i32, block: "minecraft:tinted_glass" })
+    } else if info.key == "watchtower" {
+        // Wide buttressed base.
+        ops.push(.Hollow { x0: 0i32, y0: 0i32, z0: 0i32, x1: 12i32, y1: 6i32, z1: 12i32, block: "minecraft:deepslate_bricks" })
+        ops.push(.Box { x0: 5i32, y0: 1i32, z0: 12i32, x1: 7i32, y1: 4i32, z1: 12i32, block: "minecraft:air" })
+        // Cylindrical soaring stone shaft.
+        ops.push(.Cylinder { cx: 6i32, y0: 6i32, cz: 6i32, radius: 5i32, height: 18i32, hollow: true, block: "minecraft:stone_bricks" })
+        // Observation deck & lantern crown.
+        ops.push(.Box { x0: 0i32, y0: 24i32, z0: 0i32, x1: 12i32, y1: 24i32, z1: 12i32, block: "minecraft:polished_deepslate" })
+        ops.push(.Walls { x0: 0i32, y0: 25i32, z0: 0i32, x1: 12i32, y1: 26i32, z1: 12i32, block: "minecraft:stone_brick_wall" })
+        ops.push(.Pillars { x0: 1i32, y0: 25i32, z0: 1i32, x1: 11i32, y1: 30i32, z1: 11i32, step: 10i32, block: "minecraft:dark_oak_log" })
+        ops.push(.Box { x0: 4i32, y0: 25i32, z0: 4i32, x1: 8i32, y1: 29i32, z1: 8i32, block: "minecraft:glowstone" })
+        ops.push(.Roof { x0: 0i32, y0: 30i32, z0: 0i32, x1: 12i32, z1: 12i32, height: 4i32, axis_x: true, block: "minecraft:deepslate_tile_slab" })
+        // Internal floor landings.
+        ops.push(.Box { x0: 3i32, y0: 12i32, z0: 3i32, x1: 9i32, y1: 12i32, z1: 9i32, block: "minecraft:spruce_planks" })
+        ops.push(.Box { x0: 3i32, y0: 18i32, z0: 3i32, x1: 9i32, y1: 18i32, z1: 9i32, block: "minecraft:spruce_planks" })
+    } else if info.key == "bridge" {
+        // Four stone bridge piers & triple viaduct arches.
+        for px in [0i32, 11i32, 22i32, 33i32] {
+            ops.push(.Box { x0: px, y0: 0i32, z0: 1i32, x1: px + 1i32, y1: 7i32, z1: 9i32, block: "minecraft:deepslate_bricks" })
+        }
+        ops.push(.Arch { cx: 6i32, y0: 3i32, cz: 1i32, radius: 5i32, depth: 9i32, axis_x: true, block: "minecraft:stone_bricks" })
+        ops.push(.Arch { cx: 17i32, y0: 3i32, cz: 1i32, radius: 5i32, depth: 9i32, axis_x: true, block: "minecraft:stone_bricks" })
+        ops.push(.Arch { cx: 28i32, y0: 3i32, cz: 1i32, radius: 5i32, depth: 9i32, axis_x: true, block: "minecraft:stone_bricks" })
+        // Roadway deck + cobbled center + parapet walls + street lamps.
+        ops.push(.Box { x0: 0i32, y0: 8i32, z0: 0i32, x1: 34i32, y1: 8i32, z1: 10i32, block: "minecraft:stone_bricks" })
+        ops.push(.Box { x0: 0i32, y0: 8i32, z0: 2i32, x1: 34i32, y1: 8i32, z1: 8i32, block: "minecraft:cobblestone" })
+        ops.push(.Box { x0: 0i32, y0: 9i32, z0: 0i32, x1: 34i32, y1: 10i32, z1: 0i32, block: "minecraft:stone_brick_wall" })
+        ops.push(.Box { x0: 0i32, y0: 9i32, z0: 10i32, x1: 34i32, y1: 10i32, z1: 10i32, block: "minecraft:stone_brick_wall" })
+        ops.push(.Pillars { x0: 2i32, y0: 9i32, z0: 0i32, x1: 32i32, y1: 11i32, z1: 10i32, step: 10i32, block: "minecraft:deepslate_brick_wall" })
+        ops.push(.Pillars { x0: 2i32, y0: 12i32, z0: 0i32, x1: 32i32, y1: 12i32, z1: 10i32, step: 10i32, block: "minecraft:sea_lantern" })
+    } else if info.key == "dome" {
+        // Circular observatory plinth & glowing core.
+        ops.push(.Cylinder { cx: 11i32, y0: 0i32, cz: 11i32, radius: 11i32, height: 2i32, hollow: false, block: "minecraft:polished_deepslate" })
+        ops.push(.Cylinder { cx: 11i32, y0: 2i32, cz: 11i32, radius: 10i32, height: 2i32, hollow: true, block: "minecraft:cut_copper" })
+        // Geodesic glass hemisphere dome.
+        ops.push(.Dome { cx: 11i32, y0: 4i32, cz: 11i32, radius: 10i32, hollow: true, block: "minecraft:glass" })
+        // Structural ribs & entry portal.
+        ops.push(.Arch { cx: 11i32, y0: 4i32, cz: 11i32, radius: 10i32, depth: 1i32, axis_x: true, block: "minecraft:oxidized_cut_copper" })
+        ops.push(.Arch { cx: 11i32, y0: 4i32, cz: 11i32, radius: 10i32, depth: 1i32, axis_x: false, block: "minecraft:oxidized_cut_copper" })
+        ops.push(.Box { x0: 9i32, y0: 2i32, z0: 19i32, x1: 13i32, y1: 6i32, z1: 22i32, block: "minecraft:air" })
+        ops.push(.Cylinder { cx: 11i32, y0: 2i32, cz: 11i32, radius: 2i32, height: 1i32, hollow: false, block: "minecraft:sea_lantern" })
+    } else if info.key == "hall" {
+        // Cathedral-scale testing hall.
+        ops.push(.Box { x0: 0i32, y0: 0i32, z0: 0i32, x1: 28i32, y1: 0i32, z1: 18i32, block: "minecraft:polished_deepslate" })
+        ops.push(.Grid { x0: 2i32, y: 0i32, z0: 2i32, x1: 26i32, z1: 16i32, step: 4i32, block: "minecraft:smooth_quartz" })
+        ops.push(.Walls { x0: 0i32, y0: 1i32, z0: 0i32, x1: 28i32, y1: 10i32, z1: 18i32, block: "minecraft:stone_bricks" })
+        ops.push(.Box { x0: 3i32, y0: 4i32, z0: 0i32, x1: 25i32, y1: 8i32, z1: 0i32, block: "minecraft:glass" })
+        ops.push(.Box { x0: 3i32, y0: 4i32, z0: 18i32, x1: 25i32, y1: 8i32, z1: 18i32, block: "minecraft:glass" })
+        ops.push(.Box { x0: 0i32, y0: 1i32, z0: 7i32, x1: 0i32, y1: 6i32, z1: 11i32, block: "minecraft:air" })
+        ops.push(.Box { x0: 28i32, y0: 1i32, z0: 7i32, x1: 28i32, y1: 6i32, z1: 11i32, block: "minecraft:air" })
+        ops.push(.Pillars { x0: 4i32, y0: 1i32, z0: 4i32, x1: 24i32, y1: 10i32, z1: 14i32, step: 5i32, block: "minecraft:quartz_pillar" })
+        ops.push(.Roof { x0: 0i32, y0: 11i32, z0: 0i32, x1: 28i32, z1: 18i32, height: 5i32, axis_x: false, block: "minecraft:deepslate_tiles" })
+        ops.push(.Grid { x0: 4i32, y: 11i32, z0: 6i32, x1: 24i32, z1: 12i32, step: 6i32, block: "minecraft:sea_lantern" })
+    } else if info.key == "lab" {
+        ops.push(.Hollow { x0: 0i32, y0: 0i32, z0: 0i32, x1: 22i32, y1: 11i32, z1: 22i32, block: "minecraft:iron_block" })
+        ops.push(.Box { x0: 1i32, y0: 0i32, z0: 1i32, x1: 21i32, y1: 0i32, z1: 21i32, block: "minecraft:polished_deepslate" })
+        ops.push(.Box { x0: 4i32, y0: 3i32, z0: 0i32, x1: 18i32, y1: 8i32, z1: 0i32, block: "minecraft:light_blue_stained_glass" })
+        ops.push(.Box { x0: 4i32, y0: 3i32, z0: 22i32, x1: 18i32, y1: 8i32, z1: 22i32, block: "minecraft:light_blue_stained_glass" })
+        ops.push(.Box { x0: 9i32, y0: 1i32, z0: 22i32, x1: 13i32, y1: 4i32, z1: 22i32, block: "minecraft:air" })
+        ops.push(.Box { x0: 7i32, y0: 1i32, z0: 7i32, x1: 15i32, y1: 1i32, z1: 15i32, block: "minecraft:smooth_quartz" })
+        ops.push(.Grid { x0: 3i32, y: 10i32, z0: 3i32, x1: 19i32, z1: 19i32, step: 8i32, block: "minecraft:sea_lantern" })
+        ops.push(.Pillars { x0: 3i32, y0: 1i32, z0: 3i32, x1: 19i32, y1: 10i32, z1: 19i32, step: 16i32, block: "minecraft:copper_block" })
+    } else {
+        // `film_set`: cinema street set with twin facades, cobbled avenue & lighting gantry.
+        ops.push(.Box { x0: 0i32, y0: 0i32, z0: 0i32, x1: 28i32, y1: 0i32, z1: 22i32, block: "minecraft:gray_concrete" })
+        ops.push(.Box { x0: 0i32, y0: 0i32, z0: 7i32, x1: 28i32, y1: 0i32, z1: 15i32, block: "minecraft:cobblestone" })
+        // North brick storefront facade.
+        ops.push(.Hollow { x0: 1i32, y0: 1i32, z0: 0i32, x1: 13i32, y1: 11i32, z1: 6i32, block: "minecraft:bricks" })
+        ops.push(.Box { x0: 3i32, y0: 2i32, z0: 6i32, x1: 11i32, y1: 4i32, z1: 6i32, block: "minecraft:glass" })
+        ops.push(.Box { x0: 3i32, y0: 7i32, z0: 6i32, x1: 11i32, y1: 9i32, z1: 6i32, block: "minecraft:glass" })
+        // East timber townhouse facade.
+        ops.push(.Hollow { x0: 15i32, y0: 1i32, z0: 0i32, x1: 27i32, y1: 10i32, z1: 6i32, block: "minecraft:spruce_planks" })
+        ops.push(.Roof { x0: 15i32, y0: 11i32, z0: 0i32, x1: 27i32, z1: 6i32, height: 4i32, axis_x: true, block: "minecraft:deepslate_tiles" })
+        ops.push(.Box { x0: 17i32, y0: 2i32, z0: 6i32, x1: 25i32, y1: 4i32, z1: 6i32, block: "minecraft:glass" })
+        // Streetlamps & overhead cinema gantry rig.
+        ops.push(.Pillars { x0: 3i32, y0: 1i32, z0: 7i32, x1: 25i32, y1: 4i32, z1: 15i32, step: 8i32, block: "minecraft:iron_bars" })
+        ops.push(.Pillars { x0: 3i32, y0: 5i32, z0: 7i32, x1: 25i32, y1: 5i32, z1: 15i32, step: 8i32, block: "minecraft:lantern" })
+        ops.push(.Grid { x0: 2i32, y: 15i32, z0: 6i32, x1: 26i32, z1: 18i32, step: 8i32, block: "minecraft:iron_bars" })
+        ops.push(.Pillars { x0: 6i32, y0: 14i32, z0: 10i32, x1: 22i32, y1: 14i32, z1: 14i32, step: 8i32, block: "minecraft:sea_lantern" })
+    }
+    .Some((move info, move ops))
+}
+
+/// Compiles a lightweight `echo.Blueprint` preview card from a preset's palette and footprint
+/// so Synapse Studio can inspect layers and block totals with Echo's spatial library.
+pub fn preset_echo_blueprint(key: str) -> Option<echo.Blueprint> {
+    let .Some((info, ops)) = preset_ops(key) else { return .None }
+    let palette: Vec<echo.BlockPart> = Vec.new<echo.BlockPart>()
+    let runs: Vec<echo.BlockRun> = Vec.new<echo.BlockRun>()
+    for i in 0u64..ops.len() {
+        let block: str = op_block_name(ops[i])
+        if block == "" || block == "minecraft:air" { continue }
+        let slot: u32 = find_or_push_part(mut palette, block)
+        let y: i32 = i.to_i32()
+        let len: u32 = std.num.max(1u32, std.num.min(info.width.to_u32(), 16u32))
+        runs.push(echo.BlockRun { x: 0i32, y, z: 0i32, part: slot, length: len })
+    }
+    if runs.is_empty() { return .None }
+    let spec: echo.BlueprintSpec = echo.BlueprintSpec { name: info.title, palette: move palette, runs: move runs }
+    echo.Blueprint.compile(move spec).ok()
+}
+
+priv fn find_or_push_part(mut palette: Vec<echo.BlockPart>, block: str) -> u32 {
+    for i in 0u64..palette.len() {
+        if palette[i].state == block { return i.to_u32() }
+    }
+    let idx: u32 = palette.len().to_u32()
+    palette.push(echo.BlockPart { state: block.clone(), name: short_block_name(block) })
+    idx
+}
+
+/// Strips the `"minecraft:"` namespace prefix for compact UI display.
+pub fn short_block_name(block: str) -> str {
+    if block.starts_with("minecraft:") { block[10u64..].clone() } else { block.clone() }
+}
+
+priv fn op_block_name(op: BuildOp) -> str {
+    match op {
+        .Box { block, .. } => block.clone(),
+        .Hollow { block, .. } => block.clone(),
+        .Walls { block, .. } => block.clone(),
+        .Cylinder { block, .. } => block.clone(),
+        .Dome { block, .. } => block.clone(),
+        .Arch { block, .. } => block.clone(),
+        .Roof { block, .. } => block.clone(),
+        .Grid { block, .. } => block.clone(),
+        .Pillars { block, .. } => block.clone(),
+        .Stairs { block, .. } => block.clone(),
+        .Prop { .. } => "",
+    }
+}
+
+priv fn parse_i32_ascii(s: str) -> Option<i32> {
+    let t: str = s.trim()
+    if t.len() == 0u64 || t.len() > 7u64 { return .None }
+    let neg: bool = t.byte(0u64) == '-'
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    if start >= t.len() { return .None }
+    let acc: i64 = 0i64
+    for i in start..t.len() {
+        let b: u8 = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10i64 + (b - '0').to_i64()
+    }
+    let v: i64 = if neg { -acc } else { acc }
+    if v < -2048i64 || v > 2048i64 { return .None }
+    .Some(v.to_i32())
+}
+
+priv fn ensure_ns(block: str) -> str {
+    let b: str = block.trim()
+    if (b.find(":") ?? b.len()) < b.len() { b } else { "minecraft:${b}" }
+}
+
+/// Parses a semicolon-separated declarative build spec emitted by agents or `/synapses build spec`.
+///
+/// Supported ops:
+/// - `box x0 y0 z0 x1 y1 z1 block`
+/// - `hollow x0 y0 z0 x1 y1 z1 block`
+/// - `walls x0 y0 z0 x1 y1 z1 block`
+/// - `cyl cx y0 cz r h hollow(0|1) block`
+/// - `dome cx y0 cz r hollow(0|1) block`
+/// - `arch cx y0 cz r depth axis_x(0|1) block`
+/// - `roof x0 y0 z0 x1 z1 h axis_x(0|1) block`
+/// - `grid x0 y z0 x1 z1 step block`
+/// - `pillars x0 y0 z0 x1 y1 z1 step block`
+/// - `stairs x y z steps dx dz width block`
+/// - `prop x y z entity_id`
+pub fn parse_spec_ops(spec: str) -> Vec<BuildOp> {
+    let ops: Vec<BuildOp> = Vec.new<BuildOp>()
+    let lines: Vec<str> = spec.split(";")
+    for i in 0u64..lines.len() {
+        let raw: str = lines[i].trim()
+        if raw == "" { continue }
+        let tok: Vec<str> = raw.split(" ")
+        let words: Vec<str> = Vec.new<str>()
+        for k in 0u64..tok.len() {
+            let w: str = tok[k].trim()
+            if w != "" { words.push(w) }
+        }
+        if words.len() < 5u64 { continue }
+        let kind: str = ascii_lower(words[0u64])
+        if (kind == "box" || kind == "hollow" || kind == "walls") && words.len() >= 8u64 {
+            let .Some(x0) = parse_i32_ascii(words[1u64]) else { continue }
+            let .Some(y0) = parse_i32_ascii(words[2u64]) else { continue }
+            let .Some(z0) = parse_i32_ascii(words[3u64]) else { continue }
+            let .Some(x1) = parse_i32_ascii(words[4u64]) else { continue }
+            let .Some(y1) = parse_i32_ascii(words[5u64]) else { continue }
+            let .Some(z1) = parse_i32_ascii(words[6u64]) else { continue }
+            let block: str = ensure_ns(words[7u64])
+            if kind == "box" { ops.push(.Box { x0, y0, z0, x1, y1, z1, block }) }
+            else if kind == "hollow" { ops.push(.Hollow { x0, y0, z0, x1, y1, z1, block }) }
+            else { ops.push(.Walls { x0, y0, z0, x1, y1, z1, block }) }
+        } else if (kind == "cyl" || kind == "cylinder") && words.len() >= 8u64 {
+            let .Some(cx) = parse_i32_ascii(words[1u64]) else { continue }
+            let .Some(y0) = parse_i32_ascii(words[2u64]) else { continue }
+            let .Some(cz) = parse_i32_ascii(words[3u64]) else { continue }
+            let .Some(radius) = parse_i32_ascii(words[4u64]) else { continue }
+            let .Some(height) = parse_i32_ascii(words[5u64]) else { continue }
+            let hollow: bool = words[6u64] == "1" || words[6u64] == "true"
+            ops.push(.Cylinder { cx, y0, cz, radius, height, hollow, block: ensure_ns(words[7u64]) })
+        } else if kind == "dome" && words.len() >= 7u64 {
+            let .Some(cx) = parse_i32_ascii(words[1u64]) else { continue }
+            let .Some(y0) = parse_i32_ascii(words[2u64]) else { continue }
+            let .Some(cz) = parse_i32_ascii(words[3u64]) else { continue }
+            let .Some(radius) = parse_i32_ascii(words[4u64]) else { continue }
+            let hollow: bool = words[5u64] == "1" || words[5u64] == "true"
+            ops.push(.Dome { cx, y0, cz, radius, hollow, block: ensure_ns(words[6u64]) })
+        } else if kind == "arch" && words.len() >= 8u64 {
+            let .Some(cx) = parse_i32_ascii(words[1u64]) else { continue }
+            let .Some(y0) = parse_i32_ascii(words[2u64]) else { continue }
+            let .Some(cz) = parse_i32_ascii(words[3u64]) else { continue }
+            let .Some(radius) = parse_i32_ascii(words[4u64]) else { continue }
+            let .Some(depth) = parse_i32_ascii(words[5u64]) else { continue }
+            let axis_x: bool = words[6u64] == "1" || words[6u64] == "x"
+            ops.push(.Arch { cx, y0, cz, radius, depth, axis_x, block: ensure_ns(words[7u64]) })
+        } else if kind == "roof" && words.len() >= 9u64 {
+            let .Some(x0) = parse_i32_ascii(words[1u64]) else { continue }
+            let .Some(y0) = parse_i32_ascii(words[2u64]) else { continue }
+            let .Some(z0) = parse_i32_ascii(words[3u64]) else { continue }
+            let .Some(x1) = parse_i32_ascii(words[4u64]) else { continue }
+            let .Some(z1) = parse_i32_ascii(words[5u64]) else { continue }
+            let .Some(height) = parse_i32_ascii(words[6u64]) else { continue }
+            let axis_x: bool = words[7u64] == "1" || words[7u64] == "x"
+            ops.push(.Roof { x0, y0, z0, x1, z1, height, axis_x, block: ensure_ns(words[8u64]) })
+        } else if kind == "grid" && words.len() >= 8u64 {
+            let .Some(x0) = parse_i32_ascii(words[1u64]) else { continue }
+            let .Some(y) = parse_i32_ascii(words[2u64]) else { continue }
+            let .Some(z0) = parse_i32_ascii(words[3u64]) else { continue }
+            let .Some(x1) = parse_i32_ascii(words[4u64]) else { continue }
+            let .Some(z1) = parse_i32_ascii(words[5u64]) else { continue }
+            let .Some(step) = parse_i32_ascii(words[6u64]) else { continue }
+            ops.push(.Grid { x0, y, z0, x1, z1, step, block: ensure_ns(words[7u64]) })
+        } else if kind == "pillars" && words.len() >= 9u64 {
+            let .Some(x0) = parse_i32_ascii(words[1u64]) else { continue }
+            let .Some(y0) = parse_i32_ascii(words[2u64]) else { continue }
+            let .Some(z0) = parse_i32_ascii(words[3u64]) else { continue }
+            let .Some(x1) = parse_i32_ascii(words[4u64]) else { continue }
+            let .Some(y1) = parse_i32_ascii(words[5u64]) else { continue }
+            let .Some(z1) = parse_i32_ascii(words[6u64]) else { continue }
+            let .Some(step) = parse_i32_ascii(words[7u64]) else { continue }
+            ops.push(.Pillars { x0, y0, z0, x1, y1, z1, step, block: ensure_ns(words[8u64]) })
+        } else if kind == "stairs" && words.len() >= 9u64 {
+            let .Some(x) = parse_i32_ascii(words[1u64]) else { continue }
+            let .Some(y) = parse_i32_ascii(words[2u64]) else { continue }
+            let .Some(z) = parse_i32_ascii(words[3u64]) else { continue }
+            let .Some(steps) = parse_i32_ascii(words[4u64]) else { continue }
+            let .Some(dx) = parse_i32_ascii(words[5u64]) else { continue }
+            let .Some(dz) = parse_i32_ascii(words[6u64]) else { continue }
+            let .Some(width) = parse_i32_ascii(words[7u64]) else { continue }
+            ops.push(.Stairs { x, y, z, steps, dx, dz, width, block: ensure_ns(words[8u64]) })
+        } else if kind == "prop" && words.len() >= 5u64 {
+            let .Some(x) = parse_i32_ascii(words[1u64]) else { continue }
+            let .Some(y) = parse_i32_ascii(words[2u64]) else { continue }
+            let .Some(z) = parse_i32_ascii(words[3u64]) else { continue }
+            ops.push(.Prop { x, y, z, entity_id: ensure_ns(words[4u64]), snbt: "" })
+        }
+    }
+    ops
+}
+
+/// One queued box fill in world coordinates.
+@derive(Copy)
+pub struct QueuedBox {
+    /// Inclusive bounds.
+    pub x0: i32
+    pub y0: i32
+    pub z0: i32
+    pub x1: i32
+    pub y1: i32
+    pub z1: i32
+    /// Resolved `BlockState` ID (`0` = air).
+    pub state_id: u32
+}
+
+/// One queued prop entity spawn in world coordinates.
+pub struct QueuedProp {
+    /// World coordinates.
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    /// `xxh64("ns:path", 0)` entity type hash.
+    pub type_hash: u64
+    /// Optional SNBT payload.
+    pub snbt: str
+}
+
+/// Bounding box saved for instant undo of the most recent structure build.
+@derive(Copy)
+pub struct UndoBounds {
+    /// Dimension ID.
+    pub dim: i32
+    /// Inclusive world coordinates.
+    pub x0: i32
+    pub y0: i32
+    pub z0: i32
+    pub x1: i32
+    pub y1: i32
+    pub z1: i32
+}
+
+/// Server-side chunked Builder queue that places mega-structures smoothly across ticks.
+pub struct BuildEngine {
+    /// Active build name (`""` when idle).
+    pub active_name: str
+    /// Active target dimension.
+    pub dim: i32
+    /// Queued box fills (`fill_box`).
+    pub boxes: Vec<QueuedBox>
+    /// Current cursor in `boxes`.
+    pub box_idx: u64
+    /// Queued scattered block triples `(x, y, z)`.
+    pub coords: Vec<i32>
+    /// Queued scattered block state IDs.
+    pub states: Vec<u32>
+    /// Current cursor in `states`.
+    pub block_idx: u64
+    /// Queued entity props.
+    pub props: Vec<QueuedProp>
+    /// Total estimated blocks in the active job.
+    pub total_blocks: u64
+    /// Blocks placed so far in the active job.
+    pub placed_blocks: u64
+    /// Undo record of the last non-stage structure build.
+    pub last_undo: Option<UndoBounds>
+}
+
+/// Creates an idle builder engine.
+pub fn BuildEngine.new() -> BuildEngine {
+    BuildEngine {
+        active_name: "",
+        dim: 0i32,
+        boxes: Vec.new<QueuedBox>(),
+        box_idx: 0u64,
+        coords: Vec.new<i32>(),
+        states: Vec.new<u32>(),
+        block_idx: 0u64,
+        props: Vec.new<QueuedProp>(),
+        total_blocks: 0u64,
+        placed_blocks: 0u64,
+        last_undo: .None,
+    }
+}
+
+/// Whether the builder still has work queued.
+@budget(max_heap_allocs: 0)
+pub fn BuildEngine.is_busy(eng: BuildEngine) -> bool {
+    eng.box_idx < eng.boxes.len() || eng.block_idx < eng.states.len() || eng.props.len() > 0u64
+}
+
+priv fn rotate_local(x: i32, z: i32, w: i32, d: i32, rot: u8) -> (i32, i32) {
+    let r: u8 = rot & 3u8
+    if r == 1u8 { return (d - 1i32 - z, x) }
+    if r == 2u8 { return (w - 1i32 - x, d - 1i32 - z) }
+    if r == 3u8 { return (z, w - 1i32 - x) }
+    (x, z)
+}
+
+priv fn resolve_state(block: str) -> u32 needs { marrow.WorldRead } {
+    if block == "minecraft:air" || block == "air" { return 0u32 }
+    marrow.WorldRead.block_state_id(block) ?? (marrow.WorldRead.block_state_id("minecraft:stone_bricks") ?? 1u32)
+}
+
+priv fn push_box(mut eng: BuildEngine, ox: i32, oy: i32, oz: i32, w: i32, d: i32, rot: u8, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32, mut min_x: i32, mut min_y: i32, mut min_z: i32, mut max_x: i32, mut max_y: i32, mut max_z: i32) {
+    let lx0: i32 = std.num.min(x0, x1)
+    let lx1: i32 = std.num.max(x0, x1)
+    let ly0: i32 = std.num.min(y0, y1)
+    let ly1: i32 = std.num.max(y0, y1)
+    let lz0: i32 = std.num.min(z0, z1)
+    let lz1: i32 = std.num.max(z0, z1)
+    if lx1 - lx0 > BUILD_MAX_SPAN || ly1 - ly0 > BUILD_MAX_SPAN || lz1 - lz0 > BUILD_MAX_SPAN { return }
+    let (rx0, rz0): (i32, i32) = rotate_local(lx0, lz0, w, d, rot)
+    let (rx1, rz1): (i32, i32) = rotate_local(lx1, lz1, w, d, rot)
+    let wx0: i32 = ox + std.num.min(rx0, rx1)
+    let wx1: i32 = ox + std.num.max(rx0, rx1)
+    let wy0: i32 = oy + ly0
+    let wy1: i32 = oy + ly1
+    let wz0: i32 = oz + std.num.min(rz0, rz1)
+    let wz1: i32 = oz + std.num.max(rz0, rz1)
+    eng.boxes.push(QueuedBox { x0: wx0, y0: wy0, z0: wz0, x1: wx1, y1: wy1, z1: wz1, state_id })
+    let vol: u64 = (wx1 - wx0 + 1i32).to_u64() * (wy1 - wy0 + 1i32).to_u64() * (wz1 - wz0 + 1i32).to_u64()
+    eng.total_blocks += vol
+    if wx0 < min_x { min_x = wx0 }
+    if wy0 < min_y { min_y = wy0 }
+    if wz0 < min_z { min_z = wz0 }
+    if wx1 > max_x { max_x = wx1 }
+    if wy1 > max_y { max_y = wy1 }
+    if wz1 > max_z { max_z = wz1 }
+}
+
+priv fn push_point(mut eng: BuildEngine, ox: i32, oy: i32, oz: i32, w: i32, d: i32, rot: u8, lx: i32, ly: i32, lz: i32, state_id: u32, mut min_x: i32, mut min_y: i32, mut min_z: i32, mut max_x: i32, mut max_y: i32, mut max_z: i32) {
+    let (rx, rz): (i32, i32) = rotate_local(lx, lz, w, d, rot)
+    let wx: i32 = ox + rx
+    let wy: i32 = oy + ly
+    let wz: i32 = oz + rz
+    eng.coords.push(wx)
+    eng.coords.push(wy)
+    eng.coords.push(wz)
+    eng.states.push(state_id)
+    eng.total_blocks += 1u64
+    if wx < min_x { min_x = wx }
+    if wy < min_y { min_y = wy }
+    if wz < min_z { min_z = wz }
+    if wx > max_x { max_x = wx }
+    if wy > max_y { max_y = wy }
+    if wz > max_z { max_z = wz }
+}
+
+/// Compiles `ops` into queued world writes anchored at `(ox, oy, oz)` with rotation `rot` (`0..3`).
+pub fn BuildEngine.enqueue(
+    mut eng: BuildEngine,
+    name: str,
+    dim: i32,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    w: i32,
+    d: i32,
+    rot: u8,
+    ops: Vec<BuildOp>,
+    record_undo: bool,
+) -> u64 needs { marrow.WorldRead } {
+    eng.active_name = name.clone()
+    eng.dim = dim
+    eng.boxes.clear()
+    eng.box_idx = 0u64
+    eng.coords.clear()
+    eng.states.clear()
+    eng.block_idx = 0u64
+    eng.props.clear()
+    eng.total_blocks = 0u64
+    eng.placed_blocks = 0u64
+
+    let min_x: i32 = 2_000_000_000i32
+    let min_y: i32 = 2_000_000_000i32
+    let min_z: i32 = 2_000_000_000i32
+    let max_x: i32 = -2_000_000_000i32
+    let max_y: i32 = -2_000_000_000i32
+    let max_z: i32 = -2_000_000_000i32
+
+    for i in 0u64..ops.len() {
+        match ops[i] {
+            .Box { x0, y0, z0, x1, y1, z1, block } => {
+                let sid: u32 = resolve_state(block)
+                push_box(mut eng, ox, oy, oz, w, d, rot, x0, y0, z0, x1, y1, z1, sid, mut min_x, mut min_y, mut min_z, mut max_x, mut max_y, mut max_z)
+            },
+            .Hollow { x0, y0, z0, x1, y1, z1, block } => {
+                let sid: u32 = resolve_state(block)
+                let ax0: i32 = std.num.min(x0, x1)
+                let ax1: i32 = std.num.max(x0, x1)
+                let ay0: i32 = std.num.min(y0, y1)
+                let ay1: i32 = std.num.max(y0, y1)
+                let az0: i32 = std.num.min(z0, z1)
+                let az1: i32 = std.num.max(z0, z1)
+                push_box(mut eng, ox, oy, oz, w, d, rot, ax0, ay0, az0, ax1, ay1, az1, sid, mut min_x, mut min_y, mut min_z, mut max_x, mut max_y, mut max_z)
+                if ax1 - ax0 >= 2i32 && ay1 - ay0 >= 2i32 && az1 - az0 >= 2i32 {
+                    push_box(mut eng, ox, oy, oz, w, d, rot, ax0 + 1i32, ay0 + 1i32, az0 + 1i32, ax1 - 1i32, ay1 - 1i32, az1 - 1i32, 0u32, mut min_x, mut min_y, mut min_z, mut max_x, mut max_y, mut max_z)
+                }
+            },
+            .Walls { x0, y0, z0, x1, y1, z1, block } => {
+                let sid: u32 = resolve_state(block)
+                let ax0: i32 = std.num.min(x0, x1)
+                let ax1: i32 = std.num.max(x0, x1)
+                let ay0: i32 = std.num.min(y0, y1)
+                let ay1: i32 = std.num.max(y0, y1)
+                let az0: i32 = std.num.min(z0, z1)
+                let az1: i32 = std.num.max(z0, z1)
+                push_box(mut eng, ox, oy, oz, w, d, rot, ax0, ay0, az0, ax1, ay1, az0, sid, mut min_x, mut min_y, mut min_z, mut max_x, mut max_y, mut max_z)
+                push_box(mut eng, ox, oy, oz, w, d, rot, ax0, ay0, az1, ax1, ay1, az1, sid, mut min_x, mut min_y, mut min_z, mut max_x, mut max_y, mut max_z)
+                push_box(mut eng, ox, oy, oz, w, d, rot, ax0, ay0, az0, ax0, ay1, az1, sid, mut min_x, mut min_y, mut min_z, mut max_x, mut max_y, mut max_z)
+                push_box(mut eng, ox, oy, oz, w, d, rot, ax1, ay0, az0, ax1, ay1, az1, sid, mut min_x, mut min_y, mut min_z, mut max_x, mut max_y, mut max_z)
+            },
+            .Cylinder { cx, y0, cz, radius, height, hollow, block } => {
+                let sid: u32 = resolve_state(block)
+                let r: i32 = std.num.max(1i32, std.num.min(radius, 32i32))
+                let hh: i32 = std.num.max(1i32, std.num.min(height, 64i32))
+                let r2: i32 = r * r
+                let ir2: i32 = (r - 1i32) * (r - 1i32)
+                for dy in 0i32..hh {
+                    for dx in -r..(r + 1i32) {
+                        for dz in -r..(r + 1i32) {
+                            let d2: i32 = dx * dx + dz * dz
+                            if d2 <= r2 && (!hollow || d2 >= ir2) {
+                                push_point(mut eng, ox, oy, oz, w, d, rot, cx + dx, y0 + dy, cz + dz, sid, mut min_x, mut min_y, mut min_z, mut max_x, mut max_y, mut max_z)
+                            }
+                        }
+                    }
+                }
+            },
+            .Dome { cx, y0, cz, radius, hollow, block } => {
+                let sid: u32 = resolve_state(block)
+                let r: i32 = std.num.max(2i32, std.num.min(radius, 28i32))
+                let r2: i32 = r * r
+                let ir2: i32 = (r - 1i32) * (r - 1i32)
+                for dy in 0i32..(r + 1i32) {
+                    for dx in -r..(r + 1i32) {
+                        for dz in -r..(r + 1i32) {
+                            let d2: i32 = dx * dx + dy * dy + dz * dz
+                            if d2 <= r2 && (!hollow || d2 >= ir2) {
+                                push_point(mut eng, ox, oy, oz, w, d, rot, cx + dx, y0 + dy, cz + dz, sid, mut min_x, mut min_y, mut min_z, mut max_x, mut max_y, mut max_z)
+                            }
+                        }
+                    }
+                }
+            },
+            .Arch { cx, y0, cz, radius, depth, axis_x, block } => {
+                let sid: u32 = resolve_state(block)
+                let r: i32 = std.num.max(2i32, std.num.min(radius, 24i32))
+                let dep: i32 = std.num.max(1i32, std.num.min(depth, 24i32))
+                let r2: i32 = r * r
+                let ir2: i32 = (r - 1i32) * (r - 1i32)
+                for dy in 0i32..(r + 1i32) {
+                    for du in -r..(r + 1i32) {
+                        let d2: i32 = du * du + dy * dy
+                        if d2 <= r2 && d2 >= ir2 {
+                            for dd in 0i32..dep {
+                                let lx: i32 = if axis_x { cx + du } else { cx + dd }
+                                let lz: i32 = if axis_x { cz + dd } else { cz + du }
+                                push_point(mut eng, ox, oy, oz, w, d, rot, lx, y0 + dy, lz, sid, mut min_x, mut min_y, mut min_z, mut max_x, mut max_y, mut max_z)
+                            }
+                        }
+                    }
+                }
+            },
+            .Roof { x0, y0, z0, x1, z1, height, axis_x, block } => {
+                let sid: u32 = resolve_state(block)
+                let ax0: i32 = std.num.min(x0, x1)
+                let ax1: i32 = std.num.max(x0, x1)
+                let az0: i32 = std.num.min(z0, z1)
+                let az1: i32 = std.num.max(z0, z1)
+                let hh: i32 = std.num.max(1i32, std.num.min(height, 24i32))
+                for step in 0i32..hh {
+                    if axis_x {
+                        if az0 + step > az1 - step { break }
+                        push_box(mut eng, ox, oy, oz, w, d, rot, ax0, y0 + step, az0 + step, ax1, y0 + step, az1 - step, sid, mut min_x, mut min_y, mut min_z, mut max_x, mut max_y, mut max_z)
+                    } else {
+                        if ax0 + step > ax1 - step { break }
+                        push_box(mut eng, ox, oy, oz, w, d, rot, ax0 + step, y0 + step, az0, ax1 - step, y0 + step, az1, sid, mut min_x, mut min_y, mut min_z, mut max_x, mut max_y, mut max_z)
+                    }
+                }
+            },
+            .Grid { x0, y, z0, x1, z1, step, block } => {
+                let sid: u32 = resolve_state(block)
+                let ax0: i32 = std.num.min(x0, x1)
+                let ax1: i32 = std.num.max(x0, x1)
+                let az0: i32 = std.num.min(z0, z1)
+                let az1: i32 = std.num.max(z0, z1)
+                let st: i32 = std.num.max(2i32, step)
+                let gx: i32 = ax0
+                while gx <= ax1 {
+                    push_box(mut eng, ox, oy, oz, w, d, rot, gx, y, az0, gx, y, az1, sid, mut min_x, mut min_y, mut min_z, mut max_x, mut max_y, mut max_z)
+                    gx += st
+                }
+                let gz: i32 = az0
+                while gz <= az1 {
+                    push_box(mut eng, ox, oy, oz, w, d, rot, ax0, y, gz, ax1, y, gz, sid, mut min_x, mut min_y, mut min_z, mut max_x, mut max_y, mut max_z)
+                    gz += st
+                }
+            },
+            .Pillars { x0, y0, z0, x1, y1, z1, step, block } => {
+                let sid: u32 = resolve_state(block)
+                let ax0: i32 = std.num.min(x0, x1)
+                let ax1: i32 = std.num.max(x0, x1)
+                let az0: i32 = std.num.min(z0, z1)
+                let az1: i32 = std.num.max(z0, z1)
+                let st: i32 = std.num.max(2i32, step)
+                let gx: i32 = ax0
+                while gx <= ax1 {
+                    let gz: i32 = az0
+                    while gz <= az1 {
+                        push_box(mut eng, ox, oy, oz, w, d, rot, gx, y0, gz, gx, y1, gz, sid, mut min_x, mut min_y, mut min_z, mut max_x, mut max_y, mut max_z)
+                        gz += st
+                    }
+                    gx += st
+                }
+            },
+            .Stairs { x, y, z, steps, dx, dz, width, block } => {
+                let sid: u32 = resolve_state(block)
+                let count: i32 = std.num.max(1i32, std.num.min(steps, 32i32))
+                let wid: i32 = std.num.max(1i32, std.num.min(width, 16i32))
+                for s in 0i32..count {
+                    let sx: i32 = x + dx * s
+                    let sy: i32 = y + s
+                    let sz: i32 = z + dz * s
+                    if dx != 0i32 {
+                        push_box(mut eng, ox, oy, oz, w, d, rot, sx, sy, sz, sx, sy, sz + wid - 1i32, sid, mut min_x, mut min_y, mut min_z, mut max_x, mut max_y, mut max_z)
+                    } else {
+                        push_box(mut eng, ox, oy, oz, w, d, rot, sx, sy, sz, sx + wid - 1i32, sy, sz, sid, mut min_x, mut min_y, mut min_z, mut max_x, mut max_y, mut max_z)
+                    }
+                }
+            },
+            .Prop { x, y, z, entity_id, snbt } => {
+                let (rx, rz): (i32, i32) = rotate_local(x, z, w, d, rot)
+                eng.props.push(QueuedProp {
+                    x: (ox + rx).to_f64() + 0.5,
+                    y: (oy + y).to_f64(),
+                    z: (oz + rz).to_f64() + 0.5,
+                    type_hash: std.hash.xxh64(entity_id, 0u64),
+                    snbt: snbt.clone(),
+                })
+            },
+        }
+    }
+
+    if record_undo && min_x <= max_x {
+        eng.last_undo = .Some(UndoBounds { dim, x0: min_x, y0: min_y, z0: min_z, x1: max_x, y1: max_y, z1: max_z })
+    }
+    eng.total_blocks
+}
+
+/// Queues a clean air wipe of the last recorded structure build. Returns `false` if nothing to undo.
+pub fn BuildEngine.undo(mut eng: BuildEngine) -> bool {
+    let .Some(u) = eng.last_undo else { return false }
+    eng.last_undo = .None
+    eng.active_name = "Undo"
+    eng.dim = u.dim
+    eng.boxes.clear()
+    eng.box_idx = 0u64
+    eng.coords.clear()
+    eng.states.clear()
+    eng.block_idx = 0u64
+    eng.props.clear()
+    let vol: u64 = (u.x1 - u.x0 + 1i32).to_u64() * (u.y1 - u.y0 + 1i32).to_u64() * (u.z1 - u.z0 + 1i32).to_u64()
+    eng.boxes.push(QueuedBox { x0: u.x0, y0: u.y0, z0: u.z0, x1: u.x1, y1: u.y1, z1: u.z1, state_id: 0u32 })
+    eng.total_blocks = vol
+    eng.placed_blocks = 0u64
+    true
+}
+
+/// Drains one tick budget of queued block writes and entity spawns.
+/// Returns `true` when the active job finishes on this tick.
+pub fn BuildEngine.step_tick(mut eng: BuildEngine) -> bool needs { marrow.WorldWrite } {
+    if !eng.is_busy() { return false }
+    let boxes_done: u64 = 0u64
+    while eng.box_idx < eng.boxes.len() && boxes_done < BUILD_BOXES_PER_TICK {
+        let b: QueuedBox = eng.boxes[eng.box_idx]
+        marrow.WorldWrite.fill_box(eng.dim, b.x0, b.y0, b.z0, b.x1, b.y1, b.z1, b.state_id)
+        let vol: u64 = (b.x1 - b.x0 + 1i32).to_u64() * (b.y1 - b.y0 + 1i32).to_u64() * (b.z1 - b.z0 + 1i32).to_u64()
+        eng.placed_blocks += vol
+        eng.box_idx += 1u64
+        boxes_done += 1u64
+    }
+    if eng.box_idx >= eng.boxes.len() && eng.block_idx < eng.states.len() {
+        let rem: u64 = eng.states.len() - eng.block_idx
+        let take: u64 = std.num.min(rem, BUILD_BLOCKS_PER_TICK)
+        let c_start: u64 = eng.block_idx * 3u64
+        let c_end: u64 = (eng.block_idx + take) * 3u64
+        let written: u32 = marrow.WorldWrite.set_blocks(eng.dim, eng.coords.view_of()[c_start..c_end], eng.states.view_of()[eng.block_idx..(eng.block_idx + take)])
+        let advance: u64 = if written == 0u32 { take } else { written.to_u64() }
+        eng.placed_blocks += advance
+        eng.block_idx += advance
+    }
+    if eng.box_idx >= eng.boxes.len() && eng.block_idx >= eng.states.len() && eng.props.len() > 0u64 {
+        for i in 0u64..eng.props.len() {
+            let p: QueuedProp = eng.props[i]
+            let _: ai.EntityId = marrow.WorldWrite.spawn_entity_nbt(eng.dim, marrow.Vec3d { x: p.x, y: p.y, z: p.z }, p.type_hash, p.snbt)
+        }
+        eng.props.clear()
+    }
+    !eng.is_busy()
+}

@@ -1,0 +1,135 @@
+/// Workspace stages (sky-grid test cubes and scene sets) registry for `synapsed`.
+namespace synapsed
+
+/// Base X coordinate of stage #1 (mirrors `synapse.STAGE_BASE_X`).
+pub const STAGE_BASE_X: i32 = 1000i32
+/// Base Y floor coordinate of all stages.
+pub const STAGE_BASE_Y: i32 = 128i32
+/// Spacing along +X between stages.
+pub const STAGE_STRIDE_X: i32 = 128i32
+
+/// One workspace stage cube tracked by `synapsed`.
+pub struct StageRec {
+    /// Stage ID (1, 2, ...).
+    pub id: u32
+    /// Display name.
+    pub name: str
+    /// Preset key (`lab`, `grass`, `studio`, `night`, `arena`, `void`).
+    pub preset: str
+    /// Sky-grid origin coordinates.
+    pub ox: i32
+    pub oy: i32
+    pub oz: i32
+}
+
+/// Companion registry of workspace stages so MCP agents can create and drive scenes.
+pub struct StageStore {
+    /// All known stages.
+    pub items: Vec<StageRec>
+    /// Currently active stage ID (`0` when none).
+    pub active_id: u32
+    /// Next stage ID to allocate.
+    pub next_id: u32
+}
+
+/// Starts with no stages yet.
+pub fn StageStore.new() -> StageStore {
+    StageStore { items: Vec.new<StageRec>(), active_id: 0u32, next_id: 1u32 }
+}
+
+/// Normalizes a stage preset key.
+pub fn normalize_stage_preset(raw: str) -> str {
+    let s: str = raw.trim()
+    if s == "grass" || s == "studio" || s == "night" || s == "arena" || s == "void" { return s }
+    "lab"
+}
+
+/// Finds a stage index by ID.
+pub fn StageStore.index_of(store: StageStore, id: u32) -> Option<u64> {
+    for i in 0u64..store.items.len() {
+        if store.items[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Creates or updates a stage and selects it as active.
+pub fn StageStore.upsert(mut store: StageStore, req_id: u32, preset_raw: str, name_raw: str) -> StageRec {
+    let preset: str = normalize_stage_preset(preset_raw)
+    if req_id > 0u32 && store.index_of(req_id) is .Some(idx) {
+        if name_raw.trim() != "" { store.items[idx].name = tidy(name_raw, 28u64) }
+        store.items[idx].preset = preset
+        store.active_id = req_id
+        let s: StageRec = store.items[idx]
+        return StageRec { id: s.id, name: s.name.clone(), preset: s.preset.clone(), ox: s.ox, oy: s.oy, oz: s.oz }
+    }
+    let id: u32 = if req_id > 0u32 {
+        if req_id >= store.next_id { store.next_id = req_id + 1u32 }
+        req_id
+    } else {
+        let nid: u32 = store.next_id
+        store.next_id += 1u32
+        nid
+    }
+    let ox: i32 = STAGE_BASE_X + (id - 1u32).to_i32() * STAGE_STRIDE_X
+    let clean: str = tidy(name_raw, 28u64)
+    let name: str = if clean == "" { "${preset} #${id}" } else { clean }
+    let rec: StageRec = StageRec { id, name, preset, ox, oy: STAGE_BASE_Y, oz: 0i32 }
+    store.items.push(StageRec { id: rec.id, name: rec.name.clone(), preset: rec.preset.clone(), ox: rec.ox, oy: rec.oy, oz: rec.oz })
+    store.active_id = id
+    rec
+}
+
+/// Active stage name or `"overworld"`.
+pub fn StageStore.active_name(store: StageStore) -> str {
+    if store.index_of(store.active_id) is .Some(idx) { return store.items[idx].name.clone() }
+    "overworld"
+}
+
+/// Encodes stages for `POST /config` (`synapse.stages`), capped to 250 bytes.
+pub fn StageStore.encode_list(store: StageStore) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..store.items.len() {
+        let s: StageRec = store.items[i]
+        let entry: str = "${s.id}:${s.name}:${s.preset}"
+        let extra: u64 = entry.len() + (if b.len() > 0u64 { 1u64 } else { 0u64 })
+        if b.len() + extra > 250u64 { break }
+        if b.len() > 0u64 { b.push_byte(';') }
+        b.push_str(entry)
+    }
+    b.into_str_lossy()
+}
+
+/// Formats a readable stage list for MCP `stage_list`.
+pub fn StageStore.describe(store: StageStore) -> str {
+    if store.items.len() == 0u64 {
+        return "No workspace stages yet. Call stage_create with preset lab|grass|studio|night|arena|void."
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..store.items.len() {
+        let s: StageRec = store.items[i]
+        let mark: str = if s.id == store.active_id { "*" } else { " " }
+        b.push_str("${mark} #${s.id} ${s.name} [${s.preset}] origin=(${s.ox},${s.oy},${s.oz}) size=48x32x48\n")
+    }
+    b.into_str_lossy()
+}
+
+/// Returns vanilla commands for a stage environment preset (`day`, `night`, `sunset`, `clear`, `rain`).
+pub fn stage_env_commands(mode: str) -> Vec<str> {
+    let m: str = mode.trim()
+    let cmds: Vec<str> = Vec.new<str>()
+    if m == "night" {
+        cmds.push("/time set midnight")
+        cmds.push("/weather clear")
+    } else if m == "sunset" {
+        cmds.push("/time set 12500")
+        cmds.push("/weather clear")
+    } else if m == "rain" {
+        cmds.push("/weather rain")
+    } else if m == "thunder" {
+        cmds.push("/weather thunder")
+    } else {
+        cmds.push("/time set noon")
+        cmds.push("/weather clear")
+    }
+    cmds
+}

@@ -29,6 +29,14 @@ pub const TAG_STATUS: u32 = 3u32
 pub const TAG_VOICE: u32 = 4u32
 /// `synapse.TAG_VOICE_END`.
 pub const TAG_VOICE_END: u32 = 5u32
+/// `synapse.TAG_THREAD_NEW`.
+pub const TAG_THREAD_NEW: u32 = 6u32
+/// `synapse.TAG_THREAD_SWITCH`.
+pub const TAG_THREAD_SWITCH: u32 = 7u32
+/// `synapse.TAG_STAGE_OP`.
+pub const TAG_STAGE_OP: u32 = 8u32
+/// `synapse.TAG_BUILD_OP`.
+pub const TAG_BUILD_OP: u32 = 9u32
 
 // Large enough for `PAGE` full voice events in base64.
 priv const MOST_REPLY: u64 = 1_048_576u64
@@ -89,15 +97,39 @@ pub fn Game.listen(mut g: Game, mut out: Vec<Sent>) -> bool needs { std.sys.Net 
     }
 }
 
-/// The body that shows `text` to the player and to nobody else.
-pub fn message_body(text: str, kind: str) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 64u64)
-    b.push_str("{\"type\":\"local_msg\",\"kind\":\"${kind}\",\"text\":\"")
+priv fn push_escaped(mut b: std.bytes.Bytes, text: str) {
     for i in 0u64..text.len() {
         let c: u8 = text.byte(i)
         if c == '"' || c == '\\' { b.push_byte('\\') }
         b.push_byte(if c < 0x20u8 { ' ' } else { c })
     }
+}
+
+/// The body that shows `text` to the player and to nobody else.
+pub fn message_body(text: str, kind: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 64u64)
+    b.push_str("{\"type\":\"local_msg\",\"kind\":\"${kind}\",\"text\":\"")
+    push_escaped(mut b, text)
+    b.push_str("\"}")
+    b.into_str_lossy()
+}
+
+/// The body that runs a server command (`POST /act` `cmd`).
+pub fn command_body(cmd: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cmd.len() + 32u64)
+    b.push_str("{\"type\":\"cmd\",\"text\":\"")
+    push_escaped(mut b, cmd)
+    b.push_str("\"}")
+    b.into_str_lossy()
+}
+
+/// The body that pushes a live config key/value into the mod (`POST /config`).
+pub fn config_body(key: str, value: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(key.len() + value.len() + 32u64)
+    b.push_str("{\"key\":\"")
+    push_escaped(mut b, key)
+    b.push_str("\",\"value\":\"")
+    push_escaped(mut b, value)
     b.push_str("\"}")
     b.into_str_lossy()
 }
@@ -105,6 +137,16 @@ pub fn message_body(text: str, kind: str) -> str {
 /// Shows a line in chat (`"system"`) or above the hotbar (`"actionbar"`).
 pub fn Game.show(g: Game, text: str, kind: str) -> bool needs { std.sys.Net } {
     g.ask("POST", "/act", message_body(text, kind)) is .Some(_)
+}
+
+/// Runs a server command (such as `/synapses_exec ...` or `/time set noon`).
+pub fn Game.exec_cmd(g: Game, cmd: str) -> bool needs { std.sys.Net } {
+    g.ask("POST", "/act", command_body(cmd)) is .Some(_)
+}
+
+/// Pushes a config key/value into the running mod so Synapse Studio updates live.
+pub fn Game.set_config(g: Game, key: str, value: str) -> bool needs { std.sys.Net } {
+    g.ask("POST", "/config", config_body(key, value)) is .Some(_)
 }
 
 // One request on its own connection. `.None` unless the answer is a whole `200`.

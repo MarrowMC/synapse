@@ -1,0 +1,157 @@
+/// `/synapses` client command parser and wire tag constants.
+namespace synapse
+
+/// `dev_emit` tag: a typed prompt, UTF-8 (`<thread_id>|<text>`).
+pub const TAG_PROMPT: u32 = 1u32
+/// `dev_emit` tag: stop the running request.
+pub const TAG_CANCEL: u32 = 2u32
+/// `dev_emit` tag: ask what is running.
+pub const TAG_STATUS: u32 = 3u32
+/// `dev_emit` tag: microphone sound, 48 kHz mono little-endian `i16`. An empty one starts a recording.
+pub const TAG_VOICE: u32 = 4u32
+/// `dev_emit` tag: the recording is complete.
+pub const TAG_VOICE_END: u32 = 5u32
+/// `dev_emit` tag: create a new thread, payload is optional UTF-8 title.
+pub const TAG_THREAD_NEW: u32 = 6u32
+/// `dev_emit` tag: switch active thread, payload is thread id in decimal ASCII.
+pub const TAG_THREAD_SWITCH: u32 = 7u32
+/// `dev_emit` tag: stage lifecycle event (`new|tp|reset|clear|env|...`).
+pub const TAG_STAGE_OP: u32 = 8u32
+/// `dev_emit` tag: builder operation (`preset|spec|undo|...`).
+pub const TAG_BUILD_OP: u32 = 9u32
+
+/// Net channel for client-to-server stage and builder commands.
+pub const NET_C2S_OP: u64 = 0x5359_4E31_0000_0001u64
+/// Net channel for server-to-client stage and builder status snapshots.
+pub const NET_S2C_SYNC: u64 = 0x5359_4E31_0000_0002u64
+
+/// What a `/synapses` command asks for.
+pub enum Command {
+    /// Open the Synapse Studio Echo UI.
+    OpenStudio
+    /// Show concise usage in chat.
+    Usage
+    /// Toggle the Echo HUD dock.
+    ToggleHud
+    /// Ask what is running.
+    Status
+    /// Stop what is running.
+    Cancel
+    /// Send a prompt on the active thread.
+    Prompt { text: str }
+    /// Create a new conversation thread and switch to it.
+    ThreadNew { title: str }
+    /// List all threads in chat.
+    ThreadList
+    /// Switch to an existing thread by id or name.
+    ThreadSwitch { query: str }
+    /// List all workspace stages.
+    StageList
+    /// Create a new workspace stage cube and teleport to it.
+    StageNew { preset: str, name: str }
+    /// Teleport to an existing stage.
+    StageTeleport { query: str }
+    /// Reset a stage's floor, lighting, and boundary markers.
+    StageReset { query: str }
+    /// Clear structures inside a stage.
+    StageClear { query: str }
+    /// Set environment preset (day, night, sunset, clear, rain).
+    StageEnv { mode: str }
+    /// List available mega-structure presets.
+    BuildList
+    /// Undo the last built structure.
+    BuildUndo
+    /// Build a named mega-structure preset with optional rotation (0..3).
+    BuildPreset { preset: str, rot: u8 }
+    /// Build a custom declarative spec string.
+    BuildSpec { spec: str }
+}
+
+priv fn split_word(s: str) -> (str, str) {
+    let t: str = s.trim()
+    let end: u64 = t.find(" ") ?? t.len()
+    (t[0u64..end].clone(), t[end..].trim())
+}
+
+priv fn is_known_stage_preset(name: str) -> bool {
+    name == "lab" || name == "grass" || name == "night" || name == "arena" || name == "void" || name == "studio"
+}
+
+priv fn parse_rotation(word: str) -> u8 {
+    if word == "90" || word == "1" { return 1u8 }
+    if word == "180" || word == "2" { return 2u8 }
+    if word == "270" || word == "3" { return 3u8 }
+    0u8
+}
+
+priv fn parse_stage_cmd(rest: str) -> Command {
+    if rest == "" || rest == "list" { return .StageList }
+    let (sub, tail): (str, str) = split_word(rest)
+    if sub == "new" || sub == "create" {
+        if tail == "" { return .StageNew { preset: "lab", name: "" } }
+        let (first, after): (str, str) = split_word(tail)
+        if is_known_stage_preset(first) {
+            return .StageNew { preset: first, name: after }
+        }
+        return .StageNew { preset: "lab", name: tail }
+    }
+    if sub == "tp" || sub == "go" || sub == "join" { return .StageTeleport { query: tail } }
+    if sub == "reset" { return .StageReset { query: tail } }
+    if sub == "clear" { return .StageClear { query: tail } }
+    if sub == "env" || sub == "time" { return .StageEnv { mode: if tail == "" { "day" } else { tail } } }
+    .StageTeleport { query: rest.clone() }
+}
+
+priv fn parse_build_cmd(rest: str) -> Command {
+    if rest == "" || rest == "list" { return .BuildList }
+    let (sub, tail): (str, str) = split_word(rest)
+    if sub == "undo" { return .BuildUndo }
+    if sub == "spec" && tail != "" { return .BuildSpec { spec: tail } }
+    let (rot_word, _): (str, str) = split_word(tail)
+    .BuildPreset { preset: sub, rot: parse_rotation(rot_word) }
+}
+
+/// Reads a command typed without its slash, or `.None` when it belongs to someone else.
+///
+/// Primary command is `/synapses`. `/synapse` and `/syn` remain as aliases; `/ai` is removed.
+pub fn parse_command(raw: str) -> Option<Command> {
+    let (name, rest): (str, str) = split_word(raw)
+    if name != "synapses" && name != "synapse" && name != "syn" { return .None }
+    if rest == "" { return .Some(.OpenStudio) }
+    let (sub, tail): (str, str) = split_word(rest)
+    if tail == "" {
+        if sub == "ui" || sub == "open" || sub == "studio" { return .Some(.OpenStudio) }
+        if sub == "help" { return .Some(.Usage) }
+        if sub == "hud" { return .Some(.ToggleHud) }
+        if sub == "status" { return .Some(.Status) }
+        if sub == "cancel" || sub == "stop" { return .Some(.Cancel) }
+        if sub == "threads" { return .Some(.ThreadList) }
+    }
+    if sub == "new" { return .Some(.ThreadNew { title: tail }) }
+    if sub == "thread" {
+        if tail == "" || tail == "list" { return .Some(.ThreadList) }
+        let (tsub, ttail): (str, str) = split_word(tail)
+        if tsub == "new" || tsub == "create" { return .Some(.ThreadNew { title: ttail }) }
+        return .Some(.ThreadSwitch { query: tail })
+    }
+    if sub == "stage" || sub == "stages" || sub == "cube" || sub == "cubes" || sub == "ws" || sub == "workspace" {
+        return .Some(parse_stage_cmd(tail))
+    }
+    if sub == "build" || sub == "builder" {
+        return .Some(parse_build_cmd(tail))
+    }
+    .Some(.Prompt { text: rest })
+}
+
+/// Parses a positive base-10 integer, or `.None` on any non-digit character.
+pub fn parse_u32_ascii(s: str) -> Option<u32> {
+    let t: str = s.trim()
+    if t.len() == 0u64 || t.len() > 9u64 { return .None }
+    let acc: u32 = 0u32
+    for i in 0u64..t.len() {
+        let b: u8 = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u32 + (b - '0').to_u32()
+    }
+    .Some(acc)
+}

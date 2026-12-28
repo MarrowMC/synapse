@@ -1,0 +1,10 @@
+/// Synapse: in-game coding-agent studio, workspace stages, and mega-builder for Marrow.
+Package {
+    name: "synapse"
+    caps: []
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "marrow", caps: [] },
+        Dep { name: "echo", caps: [] }
+    ]
+}

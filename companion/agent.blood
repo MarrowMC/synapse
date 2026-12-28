@@ -65,9 +65,9 @@ pub fn transcriber(name: str, wav: str) -> Vec<str> {
     if name == "hex" { ["hex", "transcribe", wav.clone()] } else { [name.clone(), wav.clone()] }
 }
 
-/// What the agent reads: where the prompt comes from, then the prompt.
-pub fn brief(prompt: str) -> str {
-    "This prompt was sent from inside a running Minecraft game. The player is testing the Marrow mod in this folder and it reloads live when you save. Make the change, then answer in one or two short plain sentences with no markdown.\n\n${prompt}\n"
+/// What the agent reads: where the prompt comes from, active thread/stage context, then the prompt.
+pub fn brief(prompt: str, thread_title: str, stage_name: str) -> str {
+    "This prompt was sent from inside a running Minecraft game via Synapse (thread: ${thread_title}, stage: ${stage_name}). The player is testing the Marrow mod in this folder and it reloads live when you save. Make the change, then answer in one or two short plain sentences with no markdown.\n\n${prompt}\n"
 }
 
 /// Most of a chat message the game accepts, less the prefix.
