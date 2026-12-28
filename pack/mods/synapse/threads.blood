@@ -53,7 +53,7 @@ pub fn ThreadDeck.new() -> ThreadDeck {
     let intro: Vec<ThreadMsg> = Vec.new<ThreadMsg>()
     intro.push(ThreadMsg {
         role: .System,
-        text: "Welcome to Synapse Studio. Ask your agent anything, open a Stage cube, or run a Builder preset.",
+        text: "Type here, or press Esc and hold R to talk.",
     })
     items.push(Thread { id: 1u32, title: "Main", messages: move intro })
     ThreadDeck { items: move items, active_id: 1u32, next_id: 2u32, last_reply_seq: 0u64 }

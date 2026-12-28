@@ -1,41 +1,87 @@
 # Synapse
 
-Talk to your coding agent from inside Minecraft, manage multiple conversation threads, spin up isolated sky-grid workspace cubes for scenes and sets, and build large structures with a dedicated mega-builder module.
+Invite local coding agents into a Minecraft world. Each connected agent gets a named NPC with its own outfit, conversations and work status. Right-click Ivy, tell her to continue the fog effect, then ask Quill to work on the light blocks. Both can work while you play.
 
-Press `J` or type `/synapses` to open **Synapse Studio** (built on [Echo](https://github.com/MarrowMC/echo)), type `/synapses make the fog warmer`, or hold `R` and say it. Your agent edits your [Marrow](https://github.com/MarrowMC/marrow) mod, builds sets or structures in-world, reloads live, and answers in both chat and the Studio thread feed.
+Synapse Studio uses [Echo](https://github.com/MarrowMC/echo) for chat, workspace stages and the structure builder. The companion, `synapsed`, handles local programs, voice transcription and communication with [Marrow](https://github.com/MarrowMC/marrow).
 
-It is two small parts:
+## Set up the game
 
-- **The mod** (`pack/mods/synapse` + bundled `pack/mods/echo`): `/synapses` command, Echo Studio UI and live HUD dock, push-to-talk voice, sky-grid workspace stages, and the chunked mega-structure builder. When idle with keys up, client ticks stay zero-allocation.
-- **`synapsed`** (`companion/`): runs beside the game, manages per-thread agent conversations, transcribes voice locally, runs `marrow dev`, syncs state to the Studio UI, and serves MCP tools and MCP Events (`player.prompt`).
+Use Minecraft `26.4.1` and Marrow `0.3.8` or newer in the `0.3` series. Update both the mod and the `synapsed` companion to `0.2.2` so they can route messages to individual NPCs.
 
-## Set up
+The [Apple Silicon bundle](https://github.com/MarrowMC/synapse/releases/tag/v0.2.2) includes both parts, built with Marrow `0.3.21`. Extract it and skip to step 1. If you installed the mod through the registry, use just the companion from the bundle or build it from source.
 
-You need Minecraft `26.4.1` with Marrow `0.3.8` or newer, and Blood `0.0.25`.
-
-```sh
-marrow fuse pack/mods -o synapse.clot --compile
-cd companion && blood build --release -o synapsed
-```
-
-1. Add `synapse.clot` to the game **next to** your own mod's `.clot`. Do not fuse the two into one pack: mods fused together only reload together.
-2. Start the game with `-Dmarrow.agent=true`.
-3. Start the companion:
+To build from source, use Blood `0.0.25` and run both commands from the same checkout.
 
 ```sh
-synapsed --agent claude --game-dir <game folder> --mod-dir <your mod> --dev
+mkdir -p build
+marrow fuse pack/mods -o build/synapse.clot --compile
+(cd companion && blood build --release -o ../build/synapsed)
 ```
 
-`--dev` also runs `marrow dev` on your mod, so saves reload and build errors show up in chat. Leave it out if you already run `marrow dev` yourself.
+1. Load `build/synapse.clot` alongside your own mod's separate `.clot` so your mod can reload independently.
+2. Launch Minecraft with `-Dmarrow.agent=true` and enter a local singleplayer world. NPCs run on its integrated server.
+3. Use the full path to `build/synapsed` in the examples below, or put the executable on your PATH. Use the same game folder for all agents. It contains `.marrow/control.json`.
 
-## In the game
+## Bring in an agent you already have open
 
-The primary command is `/synapses`. `/synapse` and `/syn` remain as aliases; `/ai` has been removed.
+Add this stdio MCP server to the coding agent's configuration. Replace the paths with absolute paths on your computer. Use the folder of the mod the agent is already working on.
+
+```json
+{
+  "mcpServers": {
+    "synapse": {
+      "command": "synapsed",
+      "args": ["--mcp", "--name", "Ivy", "--game-dir", "<game folder>", "--mod-dir", "<your mod>"]
+    },
+    "marrow": {
+      "command": "marrow",
+      "args": ["mcp", "--game-dir", "<game folder>"]
+    }
+  }
+}
+```
+
+The optional `marrow` server gives the agent Marrow's game tools. In the existing coding session, ask the agent to join.
+
+> Use Synapse to say hello with reply, then call wait_for_player. Continue our mod work here when I ask you in Minecraft. Reply in game after each request and keep listening.
+
+Each MCP process joins on its first `reply`, `wait_for_player` or `player.prompt` subscription. Listing tools leaves the world alone. Synapse never scans your computer for running agents. Repeat for another session with a different name, or omit `--name` for an automatic one. Keep the session open. A waiting agent should call `wait_for_player` again after a timeout or reply.
+
+## Run an agent from the command line
+
+Start one companion per NPC. For example, run these in separate terminals.
+
+```sh
+synapsed --name Ivy --game-dir "<game folder>" --mod-dir "<your mod>" --agent codex --dev
+synapsed --name Quill --game-dir "<game folder>" --mod-dir "<your mod>" -- my-agent
+```
+
+`--dev` runs `marrow dev` and reports reloads and build errors in game. Use one watcher per mod. Leave the flag off if a watcher is already running. If the SDK is outside a Marrow workspace, set `MARROW_SDK` to its directory before starting the companion. Give agents separate tasks when sharing files.
+
+| Option | Program |
+| --- | --- |
+| `--agent claude` | Claude Code |
+| `--agent codex` | Codex |
+| `--agent cursor` | Cursor's `cursor-agent`, after `agent login` |
+| `--agent opencode` | OpenCode |
+| `-- <program> [args...]` | Any program that reads a prompt on stdin and prints an answer |
+
+The command runs in the selected mod folder. Synapse sends the current request and up to four recent completed exchanges from that agent's thread through stdin. It never asks a CLI to resume the last session in a shared folder. Use MCP for continuity with an existing coding session.
+
+## Talk in game
+
+Up to eight companions can listen at once. Names are 1 to 16 ASCII letters, digits, underscores or hyphens, starting with a letter. NPCs appear near you in open space and catch up when you move away. A clean disconnect removes the NPC. A lost connection expires after about 12 seconds.
+
+The first agent is selected automatically. Right-click a mannequin or use **Next agent** in Studio to switch. Typed requests, voice, status and cancellation go to the selected agent. Replies return to the original conversation even if you switch while the agent works. An unknown or ambiguous name sends nothing. Use the number above the NPC to disambiguate.
 
 | Command or key | What it does |
 | --- | --- |
-| `J` or `/synapses` | Open Synapse Studio (Chat, Stages, and Builder tabs plus Thread rail) |
-| `/synapses <prompt>` | Chat with your agent on the active thread (echoed with thread tag) |
+| `/synapses agents` | List connected agents, their numbers and active threads |
+| Right-click an NPC or `/synapses @Ivy` | Select Ivy and open her chat |
+| `/synapses @Quill keep working on the lights` | Select Quill and send an instruction |
+| `/synapses @2 what changed?` | Address the agent in slot 2 |
+| `J` or `/synapses` | Open Studio with Chat, Stages and Build tabs |
+| `/synapses <prompt>` | Send a message on the selected agent's active thread |
 | `/synapses #<id> <prompt>` | Switch to thread `#<id>` and send a prompt in one chat command |
 | Hold `R` | Push-to-talk voice prompt, up to a minute |
 | `/synapses new [title]` | Start a new conversation thread and switch to it |
@@ -49,47 +95,14 @@ The primary command is `/synapses`. `/synapse` and `/syn` remain as aliases; `/a
 | `/synapses hud` | Toggle the Echo HUD dock |
 | `/synapses status` / `/synapses cancel` | Check status or cancel the running request |
 
-## Echo UI and HUD
+The HUD stays hidden while idle. In Studio, **+ @here** adds your location to a prompt. **Stop** or `/synapses cancel` stops a launched command. For an open MCP agent it cancels the Synapse request and suppresses the pending reply. The external agent controls its own running tools.
 
-Synapse follows Marrow's Design Bible (neutral achromatic deepslate `#222222`, recessed wells `#141414`, bone ink `#f2f2ef`, one Marrow crimson primary CTA `#b81d34`, top-left light bevels, and zero screen dimming) using Echo's `Panel`, `Insets`, `Widget`, `HudProfile`, `Signal`, and `Blueprint` APIs:
+## MCP tools
 
-- **Quiet Live HUD Plate:** stays completely invisible when idle so Minecraft leads, and appears only while listening, working, reloading, or placing a mega-structure.
-- **Tactile Deepslate Panel (`J` or `/synapses`):** Stone Tab Strip (`Chat`, `Stages`, `Build`) above an unbroken raised deepslate panel with zero backdrop dimming. Chat in-panel or directly in Minecraft chat (`/synapses <prompt>`, `/synapses #2 <prompt>`, `/synapses history`) with full thread syncing, one-click `@here` coordinates, 6 workspace cube presets, and 8 mega-structures with native recessed Minecraft material slots.
-
-## Any agent
-
-| | |
-| --- | --- |
-| `--agent claude` | Claude Code |
-| `--agent codex` | Codex |
-| `--agent cursor` | Cursor's `cursor-agent`, after `agent login` |
-| `--agent opencode` | OpenCode |
-| `-- <program> [args...]` | Any program that reads a prompt on stdin and prints an answer |
-
-Each thread tracks its own conversation state: creating a new thread starts a fresh agent conversation instead of continuing the previous one.
-
-### Or the agent you already have open (MCP)
-
-Add Synapse to any agent that knows MCP, in place of step 3:
-
-```json
-{
-  "mcpServers": {
-    "synapse": {
-      "command": "synapsed",
-      "args": ["--mcp", "--game-dir", "<game folder>", "--mod-dir", "<your mod>", "--dev"]
-    },
-    "marrow": { "command": "marrow", "args": ["mcp", "--game-dir", "<game folder>"] }
-  }
-}
-```
-
-Synapse's MCP server exposes:
-
-- **Player input:** `player.prompt` event (with `thread_id`, `thread_title`, and `stage`), `wait_for_player`, and `reply`
-- **Threads:** `thread_create`, `thread_list`, `thread_switch`
-- **Workspace stages and sets:** `stage_create`, `stage_list`, `stage_teleport`, `stage_reset`, `stage_clear`, `stage_set_env`
-- **Dedicated mega-builder:** `build_structure` (presets or custom declarative `ops` array), `build_undo`, `build_list_presets`
+- `player.prompt` delivers the request text, agent name, mod folder, thread ID and title, stage and cancellation flag. Use `wait_for_player` for clients without events and `reply` to speak in game.
+- `thread_create`, `thread_list` and `thread_switch` manage that agent's conversations.
+- `stage_create`, `stage_list`, `stage_teleport`, `stage_reset`, `stage_clear` and `stage_set_env` control workspace stages.
+- `build_structure`, `build_undo` and `build_list_presets` operate on the shared world.
 
 ## Voice
 
@@ -100,10 +113,10 @@ Speech is turned into text on your own computer by [Hex](https://github.com/anom
 ## Test
 
 ```sh
-marrow test pack/mods/synapse --sdk <marrow>
-marrow fuse pack/mods -o synapse.clot --compile --sdk <marrow>
-marrow pack pack -o dist --sdk <marrow>
-cd companion && blood test && blood check && blood lint
+marrow test pack/mods/synapse --sdk "$SDK"
+marrow fuse pack/mods -o build/synapse.clot --compile --sdk "$SDK"
+marrow pack pack -o build/dist --sdk "$SDK"
+(cd companion && blood test && blood check && blood lint)
 ```
 
-How it works: [ARCHITECTURE.md](ARCHITECTURE.md). MIT license.
+See [the architecture](ARCHITECTURE.md) for routing and NPC lifecycle details. MIT license.

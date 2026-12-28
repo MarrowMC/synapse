@@ -122,6 +122,7 @@ test "typed prompts and thread commands reach synapsed and never the server" {
     defer marrow.sim_close(move s)
     marrow.sim_set_agent_active(s, true)
     provide { marrow.SimHost(s) } {
+        configure(s, "synapse.agent.1", "81|Mira|123")
         type_command(s, "say hello")
         assert !cancelled(s)
         assert marrow.sim_take_dev_events(s).len() == 0u64
@@ -133,9 +134,9 @@ test "typed prompts and thread commands reach synapsed and never the server" {
 
         let sent: Vec<marrow.SimDevEvent> = marrow.sim_take_dev_events(s)
         assert sent.len() == 2u64
-        assert sent[0u64].tag == TAG_THREAD_NEW
-        assert sent[1u64].tag == TAG_PROMPT
-        assert std.bytes.eq(sent[1u64].payload.view_of(), "2|make the fog warmer")
+        assert sent[0u64].tag == 81u32 && sent[0u64].payload[0u64] == TAG_THREAD_NEW.to_u8()
+        assert sent[1u64].tag == 81u32 && sent[1u64].payload[0u64] == TAG_PROMPT.to_u8()
+        assert std.bytes.eq(sent[1u64].payload.view_of()[1u64..], "2|make the fog warmer")
 
         marrow.sim_set_agent_active(s, false)
         type_command(s, "synapses make the fog warmer")
@@ -190,7 +191,11 @@ test "held speech arrives whole and in order" {
 
     marrow.sim_set_key(s, TALK_KEY, true)
     provide { marrow.SimHost(s) } {
+        configure(s, "synapse.agent.1", "81|Mira|123")
+        configure(s, "synapse.agent.2", "94|Quill|456")
         for _ in 0u32..3u32 { on_client_tick() }
+        type_command(s, "synapses new Another task")
+        type_command(s, "synapses @Quill")
         marrow.sim_mic_push_pcm(s, said.view_of()[0u64..6000u64])
         on_client_tick()
     }
@@ -204,13 +209,16 @@ test "held speech arrives whole and in order" {
     }
 
     let events: Vec<marrow.SimDevEvent> = marrow.sim_take_dev_events(s)
-    assert events[0u64].tag == TAG_VOICE && events[0u64].payload.len() == 0u64
-    assert events[events.len() - 1u64].tag == TAG_VOICE_END
+    assert events.len() >= 3u64
+    for i in 0u64..events.len() { assert events[i].tag == 81u32 }
+    assert std.bytes.eq(events[0u64].payload.view_of(), "\x04")
+    assert std.bytes.eq(events[1u64].payload.view_of(), "\x062|Another task")
+    assert std.bytes.eq(events[events.len() - 1u64].payload.view_of(), "\x051")
     let at: u64 = 0u64
-    for e in 1u64..events.len() - 1u64 {
-        assert events[e].tag == TAG_VOICE
+    for e in 2u64..events.len() - 1u64 {
+        assert events[e].payload[0u64] == TAG_VOICE.to_u8()
         for b in 0u64..events[e].payload.len() / 2u64 {
-            let v: u16 = events[e].payload[b * 2u64].to_u16() | (events[e].payload[b * 2u64 + 1u64].to_u16() << 8u16)
+            let v: u16 = events[e].payload[b * 2u64 + 1u64].to_u16() | (events[e].payload[b * 2u64 + 2u64].to_u16() << 8u16)
             assert marrow.pcm_u16_to_i16(v) == said[at]
             at += 1u64
         }
@@ -226,5 +234,226 @@ test "a tick with keys up and clean config allocates nothing" {
     defer marrow.sim_close(move s)
     let m: Synapse = Synapse.new()
     m.cfg_dirty = false
-    provide { marrow.SimHost(s) } { quiet_tick(mut m) }
+    provide { marrow.SimHost(s) } { for _ in 0u32..22u32 { quiet_tick(mut m) } }
+    assert m.talk == .Idle && m.selected == 0u64 && m.next_agent() is .None
+}
+
+priv fn configure(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, key: str, value: str) needs { marrow.Core } {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.config.insert(key.clone(), value.clone())
+    })
+    on_config_reload()
+}
+
+test "an addressed instruction never goes to the other listener" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_agent_active(s, true)
+    provide { marrow.SimHost(s) } {
+        configure(s, "synapse.agent.1", "81|Mira|123")
+        configure(s, "synapse.agent.2", "94|Quill|456")
+        type_command(s, "synapses @Quill add light")
+        type_command(s, "synapses cancel")
+        type_command(s, "synapses @Unknown do not forward")
+        let sent: Vec<marrow.SimDevEvent> = marrow.sim_take_dev_events(s)
+        assert sent.len() == 2u64
+        assert sent[0u64].tag == 94u32 && sent[1u64].tag == 94u32
+        assert std.bytes.eq(sent[0u64].payload.view_of(), "\x011|add light")
+        assert std.bytes.eq(sent[1u64].payload.view_of(), "\x02")
+        configure(s, "synapse.agent.3", "95|QUILL|789")
+        type_command(s, "synapses @quill do not guess")
+        assert marrow.sim_take_dev_events(s).len() == 0u64
+        assert last_message(s).contains("More than one")
+        type_command(s, "synapses @3 add a lamp")
+        let exact: Vec<marrow.SimDevEvent> = marrow.sim_take_dev_events(s)
+        assert exact.len() == 1u64 && exact[0u64].tag == 95u32
+        on_shutdown()
+    }
+}
+
+priv fn interact(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, target: ai.EntityId) needs { marrow.Core, marrow.Net, marrow.WorldRead } {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.event_cancelled = false
+        st.loopback = true
+    })
+    marrow.sim_set_entity_interact_event(s, .Some(marrow.EntityInteractEvent {
+        kind: marrow.ENTITY_INTERACT_EV_INTERACT_ON, hand: 0u8, flags: 0u32, dim: 0i32,
+        player_id: marrow.LOCAL_PLAYER_ID, target_id: target, target_type_hash: mannequin_type(),
+        item_hash: 0u64, item_meta_id: 0u32, item_count: 0i32,
+        hit_pos: marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+    }))
+    on_entity_interact()
+}
+
+test "only an owned mannequin opens its own chat, then leaves on disconnect or timeout" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_agent_active(s, true)
+    let pos: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 80.0f64, z: 0.0f64 }
+    let _: ai.EntityId = marrow.sim_add_player(s, marrow.LOCAL_PLAYER_ID, 0i32, pos)
+    provide { marrow.SimHost(s) } {
+        configure(s, "synapse.agent.1", "81|Mira|123")
+        configure(s, "synapse.agent.2", "94|Quill|456")
+        configure(s, "synapse.agent.3", "123|X'bad|789")
+        on_client_tick()
+        for _ in 0u64..25u64 { on_server_tick() }
+        with_server_state(|mut st: ServerState| {
+            st.tick_count = 40u64
+            quiet_server_tick(mut st)
+        })
+        let (one, two): (ai.EntityId, ai.EntityId) = std.sync.Shared.with_mutex<marrow.SimState, (ai.EntityId, ai.EntityId)>(s, |mut st: marrow.SimState| {
+            assert st.world_ops.spawned_nbt.len() == 2u64
+            assert st.world_ops.spawned_nbt[0u64].type_hash == mannequin_type()
+            assert st.world_ops.spawned_nbt[0u64].snbt.contains("Mira")
+            assert st.world_ops.spawned_nbt[1u64].snbt.contains("Quill")
+            assert st.world_ops.spawned_nbt[0u64].pos.x != st.world_ops.spawned_nbt[1u64].pos.x
+            (st.world_ops.spawned_nbt[0u64].id, st.world_ops.spawned_nbt[1u64].id)
+        })
+        let other: ai.EntityId = marrow.WorldWrite.spawn_entity_nbt(0i32, pos, mannequin_type(), "{CustomName:'Quill'}")
+        interact(s, other)
+        assert !cancelled(s)
+        interact(s, two)
+        assert cancelled(s)
+        on_client_tick()
+        assert marrow.Ui.gui_screen_id() == STUDIO_SCREEN_ID.to_u32()
+        type_command(s, "synapses continue the mod")
+        let sent: Vec<marrow.SimDevEvent> = marrow.sim_take_dev_events(s)
+        assert sent.len() == 1u64 && sent[0u64].tag == 94u32
+
+        configure(s, "synapse.agent.2", "")
+        on_server_tick()
+        on_client_tick()
+        assert marrow.WorldRead.entity_get(two) is .None
+        assert marrow.WorldRead.entity_get(one) is .Some(_)
+        type_command(s, "synapses private follow-up")
+        assert marrow.sim_take_dev_events(s).len() == 0u64
+
+        marrow.sim_set_monotonic_ns(s, 13_000_000_000u64)
+        for _ in 0u64..22u64 { on_server_tick(); on_client_tick() }
+        assert marrow.WorldRead.entity_get(one) is .None
+        configure(s, "synapse.81.status", "working|1|Main")
+        on_server_tick()
+        type_command(s, "synapses @Mira do not revive")
+        assert marrow.sim_take_dev_events(s).len() == 0u64
+        assert marrow.WorldRead.entity_get(other) is .Some(_)
+        on_shutdown()
+    }
+}
+
+test "background replies and unsent drafts stay with the right agent" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let m: Synapse = Synapse.new()
+    provide { marrow.SimHost(s) } {
+        configure(s, "synapse.agent.1", "81|Mira|123")
+        configure(s, "synapse.agent.2", "94|Quill|456")
+        m.sync_agents(true)
+        assert m.selected == 1u64
+        assert m.next_agent() == .Some(2u64)
+        m.ui.prompt_draft = "continue the sky"
+        m.select_agent(2u64)
+        assert m.ui.prompt_draft == "" && m.next_agent() == .Some(1u64)
+        configure(s, "synapse.81.reply", "1|1|agent|Sky is ready.")
+        configure(s, "synapse.94.reply", "1|1|agent|Added lights.")
+        m.sync_agents(true)
+        assert m.contacts[1u64].threads.items[0u64].messages[1u64].text == "Sky is ready."
+        assert m.contacts[2u64].threads.items[0u64].messages[1u64].text == "Added lights."
+        m.select_agent(1u64)
+        assert m.ui.prompt_draft == "continue the sky"
+        for _ in 0u32..22u32 { quiet_tick(mut m) }
+        on_shutdown()
+    }
+}
+
+test "Studio shows the newest reply without fighting manual scroll between messages" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let m: Synapse = Synapse.new()
+    m.contacts[1u64].presence.refresh("81|Mira|1", 0u64)
+    for i in 0u64..12u64 { m.contacts[1u64].threads.push_msg(1u32, .Player, "Message ${i}") }
+    let area: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 180.0f32, 60.0f32)
+    provide { marrow.SimHost(s) } {
+        let _: UiAction = m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages)
+        assert marrow.Ui.scroll_offset("syn.chat", area, 900.0f32, 60.0f32, 22.0f32) > 0.0f32
+        marrow.Ui.set_scroll_offset("syn.chat", 0.0f32)
+        let _: UiAction = m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages)
+        assert marrow.Ui.scroll_offset("syn.chat", area, 900.0f32, 60.0f32, 22.0f32) == 0.0f32
+        m.contacts[1u64].threads.sync_reply("1|1|agent|Finished.")
+        let _: UiAction = m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages)
+        assert marrow.Ui.scroll_offset("syn.chat", area, 900.0f32, 60.0f32, 22.0f32) > 0.0f32
+    }
+}
+
+test "all eight agents stand apart even if the player turns between arrivals" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let pos: marrow.Vec3d = marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 }
+    let _: ai.EntityId = marrow.sim_add_player(s, marrow.LOCAL_PLAYER_ID, 0i32, pos)
+    provide { marrow.SimHost(s) } {
+        configure(s, "synapse.agent.1", "81|Ivy|123")
+        on_server_tick()
+        assert marrow.WorldWrite.player_teleport(marrow.LOCAL_PLAYER_ID, 0i32, pos, 45.0f32, 0.0f32)
+        for i in 2u64..MAX_AGENTS + 1u64 { configure(s, "synapse.agent.${i}", "8${i}|Helper${i}|123") }
+        on_server_tick()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            let spawned: Vec<marrow.SimSpawnedEntityNbt> = st.world_ops.spawned_nbt
+            assert spawned.len() == MAX_AGENTS
+            for i in 0u64..spawned.len() {
+                for j in 0u64..i {
+                    assert spawned[i].pos.x != spawned[j].pos.x || spawned[i].pos.z != spawned[j].pos.z
+                }
+            }
+        })
+        on_shutdown()
+    }
+}
+
+test "an obstructed landing cannot strand a mannequin when the player moves away" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let player: u32 = marrow.LOCAL_PLAYER_ID
+    let _: ai.EntityId = marrow.sim_add_player(s, player, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    provide { marrow.SimHost(s) } {
+        configure(s, "synapse.agent.1", "81|Mira|123")
+        on_server_tick()
+        let id: ai.EntityId = std.sync.Shared.with_mutex<marrow.SimState, ai.EntityId>(s, |mut st: marrow.SimState| {
+            st.world_ops.spawned_nbt[0u64].id
+        })
+        assert marrow.WorldRead.entity_get(id) is .Some(_)
+        marrow.WorldWrite.fill_box(0i32, 17i32, 62i32, -3i32, 24i32, 67i32, 4i32, 1u32)
+        assert marrow.WorldWrite.player_teleport(player, 0i32, marrow.Vec3d { x: 20.5f64, y: 64.0f64, z: 0.5f64 }, 0.0f32, 0.0f32)
+        for _ in 0u32..10u32 { on_server_tick() }
+        configure(s, "synapse.agent.1", "")
+        on_server_tick()
+        assert marrow.WorldRead.entity_get(id) is .None
+        on_shutdown()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn quiet_server_tick(mut st: ServerState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    st.tick_npcs()
+}
+
+test "returning to a saved chunk removes only abandoned Synapse mannequins" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let pos: marrow.Vec3d = marrow.Vec3d { x: 3.5f64, y: 70.0f64, z: 5.5f64 }
+    let _: ai.EntityId = marrow.sim_add_player(s, marrow.LOCAL_PLAYER_ID, 0i32, pos)
+    provide { marrow.SimHost(s) } {
+        let orphan: ai.EntityId = marrow.sim_add_entity(s, "minecraft:mannequin", 0i32, pos, 0.3f32, 1.8f32, 20.0f32)
+        let other: ai.EntityId = marrow.sim_add_entity(s, "minecraft:mannequin", 0i32, pos, 0.3f32, 1.8f32, 20.0f32)
+        let stand: ai.EntityId = marrow.sim_add_entity(s, "minecraft:armor_stand", 0i32, pos, 0.3f32, 1.8f32, 20.0f32)
+        assert marrow.WorldWrite.entity_data_set(orphan, "NPC")
+        assert marrow.WorldWrite.entity_data_set(stand, "NPC")
+        for _ in 0u64..41u64 { on_server_tick() }
+        assert marrow.WorldRead.entity_get(orphan) is .None
+        assert marrow.WorldRead.entity_get(other) is .Some(_)
+        assert marrow.WorldRead.entity_get(stand) is .Some(_)
+        with_server_state(|mut st: ServerState| {
+            st.tick_count = 60u64
+            quiet_server_tick(mut st)
+        })
+        on_shutdown()
+    }
 }

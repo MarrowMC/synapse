@@ -1,23 +1,23 @@
 /// `/synapses` client command parser and wire tag constants.
 namespace synapse
 
-/// `dev_emit` tag: a typed prompt, UTF-8 (`<thread_id>|<text>`).
+/// Message kind for a typed prompt, UTF-8 (`<thread_id>|<text>`).
 pub const TAG_PROMPT: u32 = 1u32
-/// `dev_emit` tag: stop the running request.
+/// Cancel the running request.
 pub const TAG_CANCEL: u32 = 2u32
-/// `dev_emit` tag: ask what is running.
+/// Ask what is running.
 pub const TAG_STATUS: u32 = 3u32
-/// `dev_emit` tag: microphone sound, 48 kHz mono little-endian `i16`. An empty one starts a recording.
+/// Message kind for microphone sound, 48 kHz mono little-endian `i16`. An empty one starts a recording.
 pub const TAG_VOICE: u32 = 4u32
-/// `dev_emit` tag: the recording is complete.
+/// End of recording with the original thread ID in decimal ASCII.
 pub const TAG_VOICE_END: u32 = 5u32
-/// `dev_emit` tag: create a new thread, payload is optional UTF-8 title.
+/// New thread with its ID and optional UTF-8 title.
 pub const TAG_THREAD_NEW: u32 = 6u32
-/// `dev_emit` tag: switch active thread, payload is thread id in decimal ASCII.
+/// Switch to the thread identified by its decimal ID.
 pub const TAG_THREAD_SWITCH: u32 = 7u32
-/// `dev_emit` tag: stage lifecycle event (`new|tp|reset|clear|env|...`).
+/// Message kind for stage lifecycle event (`new|tp|reset|clear|env|...`).
 pub const TAG_STAGE_OP: u32 = 8u32
-/// `dev_emit` tag: builder operation (`preset|spec|undo|...`).
+/// Message kind for builder operation (`preset|spec|undo|...`).
 pub const TAG_BUILD_OP: u32 = 9u32
 
 /// Net channel for client-to-server stage and builder commands.
@@ -33,6 +33,10 @@ pub enum Command {
     Usage
     /// Toggle the Echo HUD dock.
     ToggleHud
+    /// List listening agents and their local numbers.
+    AgentList
+    /// Select an agent, optionally sending it a prompt.
+    Address { name: str, text: str }
     /// Ask what is running.
     Status
     /// Stop what is running.
@@ -129,8 +133,12 @@ pub fn parse_command(raw: str) -> Option<Command> {
         if sub == "hud" { return .Some(.ToggleHud) }
         if sub == "status" { return .Some(.Status) }
         if sub == "cancel" || sub == "stop" { return .Some(.Cancel) }
+        if sub == "agents" { return .Some(.AgentList) }
         if sub == "threads" { return .Some(.ThreadList) }
         if sub == "history" || sub == "log" || sub == "chat" { return .Some(.ThreadHistory) }
+    }
+    if sub.starts_with("@") && !sub.starts_with("@(") {
+        return .Some(.Address { name: sub[1u64..].clone(), text: tail })
     }
     if sub.starts_with("#") && sub.len() > 1u64 {
         if parse_u32_ascii(sub[1u64..]) is .Some(tid) {

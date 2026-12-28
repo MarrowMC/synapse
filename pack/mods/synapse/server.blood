@@ -1,0 +1,112 @@
+/// Shared dispatch for player and agent stage and builder requests.
+namespace synapse
+
+priv fn encode_stages_sync(stages: StageDeck) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("stages|")
+    for i in 0u64..stages.items.len() {
+        if i > 0u64 { b.push_byte(';') }
+        let s: Stage = stages.items[i]
+        b.push_str("${s.id}:${s.name}:${s.preset.key()}")
+    }
+    b.into_str_lossy()
+}
+
+priv fn ensure_server_stage(mut st: ServerState, id: u32, preset_key: str, name: str) -> Stage {
+    if st.stages.index_of(id) is .Some(idx) {
+        let s: Stage = st.stages.items[idx]
+        return Stage { id: s.id, name: s.name.clone(), preset: s.preset, dim: s.dim, ox: s.ox, oy: s.oy, oz: s.oz }
+    }
+    let preset: StagePreset = StagePreset.from_name(preset_key)
+    let (ox, oy, oz): (i32, i32, i32) = stage_origin(if id == 0u32 { st.stages.next_id } else { id })
+    let real_id: u32 = if id == 0u32 {
+        let nid: u32 = st.stages.next_id
+        st.stages.next_id += 1u32
+        nid
+    } else {
+        if id >= st.stages.next_id { st.stages.next_id = id + 1u32 }
+        id
+    }
+    let label: str = if name.trim() == "" { "${preset.label()} #${real_id}" } else { name.trim() }
+    let created: Stage = Stage { id: real_id, name: label, preset, dim: 0i32, ox, oy, oz }
+    st.stages.items.push(Stage { id: created.id, name: created.name.clone(), preset: created.preset, dim: created.dim, ox: created.ox, oy: created.oy, oz: created.oz })
+    st.stages.active_id = real_id
+    created
+}
+
+/// Apply a stage or builder command to the authoritative world.
+pub fn ServerState.exec_op(mut st: ServerState, sender_id: u32, raw: str) needs { marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
+    let parts: Vec<str> = raw.split("|")
+    if parts.len() == 0u64 { return }
+    let kind: str = parts[0u64].trim()
+    st.notify_player = sender_id
+
+    if kind == "stage_new" && parts.len() >= 4u64 {
+        let id: u32 = parse_u32_ascii(parts[1u64]) ?? 0u32
+        let stage: Stage = ensure_server_stage(mut st, id, parts[2u64], parts[3u64])
+        let ops: Vec<BuildOp> = stage_construct_ops(stage)
+        let _: u64 = st.builder.enqueue(stage.name, stage.dim, stage.ox, stage.oy, stage.oz, STAGE_SIZE, STAGE_SIZE, 0u8, ops, false)
+        let (pos, yaw, pitch): (marrow.Vec3d, f32, f32) = stage.spawn_pose()
+        let _: bool = marrow.WorldWrite.player_teleport(sender_id, stage.dim, pos, yaw, pitch)
+        let _: bool = marrow.Net.send_player(sender_id, NET_S2C_SYNC, encode_stages_sync(st.stages))
+        return
+    }
+    if kind == "stage_tp" && parts.len() >= 2u64 {
+        let id: u32 = parse_u32_ascii(parts[1u64]) ?? st.stages.active_id
+        let stage: Stage = ensure_server_stage(mut st, id, if parts.len() >= 3u64 { parts[2u64] } else { "lab" }, if parts.len() >= 4u64 { parts[3u64] } else { "" })
+        st.stages.active_id = stage.id
+        let (pos, yaw, pitch): (marrow.Vec3d, f32, f32) = stage.spawn_pose()
+        let _: bool = marrow.WorldWrite.player_teleport(sender_id, stage.dim, pos, yaw, pitch)
+        return
+    }
+    if kind == "stage_reset" && parts.len() >= 2u64 {
+        let id: u32 = parse_u32_ascii(parts[1u64]) ?? st.stages.active_id
+        let stage: Stage = ensure_server_stage(mut st, id, if parts.len() >= 3u64 { parts[2u64] } else { "lab" }, if parts.len() >= 4u64 { parts[3u64] } else { "" })
+        let ops: Vec<BuildOp> = stage_construct_ops(stage)
+        let _: u64 = st.builder.enqueue("Reset ${stage.name}", stage.dim, stage.ox, stage.oy, stage.oz, STAGE_SIZE, STAGE_SIZE, 0u8, ops, false)
+        return
+    }
+    if kind == "stage_clear" && parts.len() >= 2u64 {
+        let id: u32 = parse_u32_ascii(parts[1u64]) ?? st.stages.active_id
+        let .Some(idx) = st.stages.index_of(id) else { return }
+        let stage: Stage = st.stages.items[idx]
+        let ops: Vec<BuildOp> = stage_clear_ops(stage)
+        let _: u64 = st.builder.enqueue("Clear ${stage.name}", stage.dim, stage.ox, stage.oy, stage.oz, STAGE_SIZE, STAGE_SIZE, 0u8, ops, false)
+        return
+    }
+    if kind == "build_preset" && parts.len() >= 4u64 {
+        let .Some((info, ops)) = preset_ops(parts[1u64]) else { return }
+        let stage_id: u32 = parse_u32_ascii(parts[2u64]) ?? st.stages.active_id
+        let rot: u8 = (parse_u32_ascii(parts[3u64]) ?? 0u32).to_u8() & 3u8
+        let (dim, ax, ay, az): (i32, i32, i32, i32) = if st.stages.index_of(stage_id) is .Some(idx) {
+            let s: Stage = st.stages.items[idx]
+            let (bx, by, bz): (i32, i32, i32) = s.build_anchor(info.width, info.depth)
+            (s.dim, bx, by, bz)
+        } else {
+            let pos: marrow.Vec3d = marrow.WorldRead.player_pos(sender_id)
+            let pdim: i32 = marrow.WorldRead.player_dim(sender_id)
+            (pdim, pos.x.to_i32() - info.width / 2i32, pos.y.to_i32(), pos.z.to_i32() - info.depth - 4i32)
+        }
+        let _: u64 = st.builder.enqueue(info.title, dim, ax, ay, az, info.width, info.depth, rot, ops, true)
+        return
+    }
+    if kind == "build_spec" && parts.len() >= 3u64 {
+        let stage_id: u32 = parse_u32_ascii(parts[1u64]) ?? st.stages.active_id
+        let spec_str: str = parts[2u64].clone()
+        let ops: Vec<BuildOp> = parse_spec_ops(spec_str)
+        if ops.is_empty() { return }
+        let (dim, ax, ay, az): (i32, i32, i32, i32) = if st.stages.index_of(stage_id) is .Some(idx) {
+            let s: Stage = st.stages.items[idx]
+            (s.dim, s.ox + 4i32, s.oy, s.oz + 4i32)
+        } else {
+            let pos: marrow.Vec3d = marrow.WorldRead.player_pos(sender_id)
+            let pdim: i32 = marrow.WorldRead.player_dim(sender_id)
+            (pdim, pos.x.to_i32() - 8i32, pos.y.to_i32(), pos.z.to_i32() - 20i32)
+        }
+        let _: u64 = st.builder.enqueue("Custom Build", dim, ax, ay, az, 40i32, 40i32, 0u8, ops, true)
+        return
+    }
+    if kind == "build_undo" {
+        let _: bool = st.builder.undo()
+    }
+}

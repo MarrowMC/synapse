@@ -27,34 +27,13 @@ pub fn Agent.named(name: str) -> Option<Agent> {
     .None
 }
 
-/// The command line. With `again` the agent picks up the conversation it had in this folder.
-/// Each agent may edit files there; anything more is up to the player's own agent settings.
-pub fn Agent.argv(a: Agent, again: bool) -> Vec<str> {
+/// Several agents may share a folder. Never resume the provider's most recent session.
+pub fn Agent.argv(a: Agent) -> Vec<str> {
     match a {
-        .Claude => {
-            let v: Vec<str> = ["claude", "-p", "--output-format", "text", "--permission-mode", "acceptEdits"]
-            if again { v.push("--continue") }
-            v
-        },
-        .Codex => {
-            let v: Vec<str> = ["codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write"]
-            if again {
-                v.push("resume")
-                v.push("--last")
-            }
-            v.push("-")
-            v
-        },
-        .Cursor => {
-            let v: Vec<str> = ["cursor-agent", "-p", "--output-format", "text", "--trust"]
-            if again { v.push("--continue") }
-            v
-        },
-        .OpenCode => {
-            let v: Vec<str> = ["opencode", "run"]
-            if again { v.push("--continue") }
-            v
-        },
+        .Claude => ["claude", "-p", "--output-format", "text", "--permission-mode", "acceptEdits"],
+        .Codex => ["codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "-"],
+        .Cursor => ["cursor-agent", "-p", "--output-format", "text", "--trust"],
+        .OpenCode => ["opencode", "run"],
         .Custom { argv } => argv.clone(),
     }
 }
@@ -65,9 +44,25 @@ pub fn transcriber(name: str, wav: str) -> Vec<str> {
     if name == "hex" { ["hex", "transcribe", wav.clone()] } else { [name.clone(), wav.clone()] }
 }
 
-/// What the agent reads: where the prompt comes from, active thread/stage context, then the prompt.
-pub fn brief(prompt: str, thread_title: str, stage_name: str) -> str {
-    "This prompt was sent from inside a running Minecraft game via Synapse (thread: ${thread_title}, stage: ${stage_name}). The player is testing the Marrow mod in this folder and it reloads live when you save. Make the change, then answer in one or two short plain sentences with no markdown.\n\n${prompt}\n"
+/// Request context captured before the player can switch projects or threads.
+pub struct PlayerPrompt {
+    /// Name on the addressed mannequin.
+    pub agent: str
+    /// Working folder in the receiving agent's environment.
+    pub mod_dir: str
+    /// Conversation to receive the reply.
+    pub thread_id: u32
+    /// Title at the time of the request.
+    pub title: str
+    /// In-game workspace.
+    pub stage: str
+    /// Typed or transcribed instruction.
+    pub text: str
+}
+
+/// The prompt for a command's stdin or an open agent's wait_for_player call.
+pub fn PlayerPrompt.brief(p: PlayerPrompt, history: str) -> str {
+    "The Minecraft player is speaking to ${p.agent} through Synapse.\nMarrow mod folder: ${p.mod_dir}\nThread #${p.thread_id}: ${p.title}\nStage: ${p.stage}\nAnswer questions directly. For requested changes, continue your work on this mod in this session. Reply in one or two short plain sentences.\n\n${history}Current request:\n${p.text}\n"
 }
 
 /// Most of a chat message the game accepts, less the prefix.

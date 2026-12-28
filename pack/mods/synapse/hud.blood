@@ -155,7 +155,7 @@ pub fn ui_text_clipped(id: str, text: str, x: f32, y: f32, w: f32, color: u32) n
 
 /// Renders a quiet Jade/F3 overlay plate ONLY while Synapse is live (listening, working,
 /// reloading, errored, or building). Stays invisible during idle gameplay so Minecraft leads.
-pub fn StudioUi.draw_hud_dock(mut ui: StudioUi, threads: ThreadDeck, stages: StageDeck) needs { marrow.Ui } {
+pub fn StudioUi.draw_hud_dock(mut ui: StudioUi, contact: Contact, stages: StageDeck) needs { marrow.Ui } {
     if !ui.hud_visible { return }
     let has_build: bool = ui.build_total > 0u64 && ui.build_placed < ui.build_total
     if ui.status == .Idle && !has_build { return }
@@ -168,7 +168,7 @@ pub fn StudioUi.draw_hud_dock(mut ui: StudioUi, threads: ThreadDeck, stages: Sta
     }
     let reading: HudReading = HudReading {
         status: ui.status,
-        thread_id: threads.active_id,
+        thread_id: contact.threads.active_id,
         stage_id: stages.active_id,
         elapsed_s: ui.elapsed_s,
         build_pct: pct,
@@ -192,7 +192,7 @@ pub fn StudioUi.draw_hud_dock(mut ui: StudioUi, threads: ThreadDeck, stages: Sta
     let label: str = if has_build {
         "${ui.build_name} · ${cur.build_pct}%"
     } else {
-        "${status_label(cur.status, cur.elapsed_s)} · ${threads.active_title()}"
+        "${contact.presence.label()} · ${status_label(cur.status, cur.elapsed_s)} · ${contact.threads.active_title()}"
     }
     let tw: f32 = marrow.Ui.measure_text(label, 0u8, 1.0f32, 0u8)
     let w: f32 = std.num.min(220.0f32, std.num.max(120.0f32, std.f32.ceil(tw) + 24.0f32))

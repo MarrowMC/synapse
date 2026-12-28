@@ -33,12 +33,14 @@ pub fn command_for(program: str, argv: Vec<str>) -> Result<std.sys.Command, str>
     .Ok(std.sys.Command.win_shell("cmd.exe", line))
 }
 
-/// Starts `argv` in `cwd` with `input` on its stdin.
-pub fn Child.start(argv: Vec<str>, cwd: str, input: str) -> Result<Child, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// Jobs have a separate process group for cancellation. The watcher shares our terminal's Ctrl-C.
+pub fn Child.start(argv: Vec<str>, cwd: str, input: str, own_group: bool = true) -> Result<Child, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Some(program) = std.sys.which(argv[0u64], .AllowScripts) else { return .Err("'${argv[0u64]}' is not installed or not on PATH") }
     let cmd: std.sys.Command = command_for(program, argv)?
     cmd.cwd = cwd.clone()
-    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    opts.own_group = own_group
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
     let io: std.sys.IoChild = match move spawned {
         .Ok { value } => move value,
         .Err { .. } => return .Err("could not start '${argv[0u64]}' in ${cwd}"),

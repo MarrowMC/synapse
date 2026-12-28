@@ -2,62 +2,69 @@ namespace synapsed
 
 test "a prompt runs to its answer, and the answer always arrives" {
     let job: Job = .Idle
-    let asked: Step = job.step(.Prompt { text: "add glow" })
+    let asked: Step = job.step(.Prompt { thread: 1u32, text: "add glow" })
     assert asked.act is .Ask { prompt: "add glow" }
-    assert job == .Working
+    assert job is .Working { thread: 1u32 }
 
-    let second: Step = job.step(.Prompt { text: "and fog" })
+    let second: Step = job.step(.Prompt { thread: 2u32, text: "and fog" })
     assert second.act is .Rest
     assert second.chat.contains("busy")
     assert second.chat.contains("/synapses cancel")
-    assert job == .Working
+    assert job is .Working { thread: 1u32 }
 
+    assert job.destination(2u32) == 1u32
     let done: Step = job.step(.Ended { ok: true, text: "Added glow." })
-    assert done.chat.contains("Added glow.")
+    assert done.bar.contains("ready")
     assert job == .Idle
 }
 
 test "speech becomes a prompt, silence and taps do not" {
     let job: Job = .Idle
-    assert job.step(.Spoke { ms: 120u64 }).act is .Rest
+    assert job.step(.Spoke { thread: 1u32, ms: 120u64 }).act is .Rest
     assert job == .Idle
 
-    assert job.step(.Spoke { ms: 900u64 }).act is .Hear
-    assert job == .Hearing
+    assert job.step(.Spoke { thread: 1u32, ms: 900u64 }).act is .Hear
+    assert job is .Hearing { thread: 1u32 }
     assert job.step(.Ended { ok: true, text: "" }).act is .Rest
     assert job == .Idle
 
-    let _: Step = job.step(.Spoke { ms: 900u64 })
+    let _: Step = job.step(.Spoke { thread: 1u32, ms: 900u64 })
     let heard: Step = job.step(.Ended { ok: true, text: "make it rain" })
     assert heard.act is .Ask { prompt: "make it rain" }
     assert heard.chat.contains("make it rain")
-    assert job == .Working
+    assert job is .Working { thread: 1u32 }
 }
 
 test "cancel kills what runs, and a failure frees the next prompt" {
     let job: Job = .Idle
     assert job.step(.Cancel).act is .Rest
-    let _: Step = job.step(.Prompt { text: "x" })
+    let _: Step = job.step(.Prompt { thread: 1u32, text: "x" })
     assert job.step(.Cancel).act is .Kill
     assert job == .Idle
 
-    let _: Step = job.step(.Spoke { ms: 900u64 })
+    let _: Step = job.step(.Spoke { thread: 1u32, ms: 900u64 })
     assert job.step(.Ended { ok: false, text: "'hex' is not installed or not on PATH" }).chat.contains("hex")
     assert job == .Idle
 }
 
-test "threads keep independent session flags and encode sync lists" {
+test "threads keep independent CLI context and encode sync lists" {
     let store: ThreadStore = ThreadStore.new()
-    assert store.active_id == 1u32 && !store.active_met()
-    store.mark_met()
-    assert store.active_met()
+    assert store.active_id == 1u32 && store.history(1u32) == ""
+    store.note_prompt(1u32, "Add fog.")
 
     let t2: u32 = store.create(0u32, "Castle Test")
-    assert t2 == 2u32 && store.active_id == 2u32 && !store.active_met()
+    store.complete(1u32, .Some("It fades at dawn."))
+    assert t2 == 2u32 && store.active_id == 2u32 && store.history(t2) == ""
     assert store.encode_list() == "1:Main;2:Castle Test"
-    assert store.next_reply_sync("agent", "Built keep.") == "1|2|agent|Built keep."
+    assert store.next_reply_sync(t2, "agent", "Built keep.") == "1|2|agent|Built keep."
 
-    assert store.switch_to(1u32) && store.active_met()
+    assert store.next_reply_sync(1u32, "agent", "Ready") == "2|1|agent|Ready"
+    assert store.switch_to(1u32) && store.history(1u32).contains("Player: Add fog.\nAgent: It fades at dawn.")
+    for i in 0u64..4u64 {
+        store.note_prompt(1u32, "Next ${i}")
+        store.complete(1u32, .Some("OK"))
+    }
+    assert !store.history(1u32).contains("Add fog.") && store.history(1u32).contains("Next 3")
     let (pid, ptext): (u32, str) = parse_prompt_payload("2|add arches")
     assert pid == 2u32 && ptext == "add arches"
 }
@@ -71,18 +78,29 @@ test "stages allocate sky coordinates and environment commands" {
     assert stage_env_commands("night").len() == 2u64
 }
 
-test "events page forward and survive bad input" {
+test "a listener only decodes its addressed prompts and voice, even on a mixed page" {
     let out: Vec<Sent> = Vec.new<Sent>()
     let next: u64 = 3u64
-    let page: str = "{\"next_seq\":9,\"dropped\":0,\"entries\":[{\"seq\":3,\"mod_id\":\"synapse\",\"tag\":1,\"ts_ns\":5,\"len\":8,\"data_b64\":\"YWRkIGdsb3c=\"},{\"seq\":8,\"mod_id\":\"synapse\",\"tag\":4,\"ts_ns\":6,\"len\":0,\"data_b64\":\"\"}]}"
-    assert parse_events(page, mut out, mut next)
+    let page: str = "{\"next_seq\":9,\"entries\":[{\"tag\":71,\"data_b64\":\"AWFkZCBnbG93\"},{\"tag\":93,\"data_b64\":\"AW90aGVy\"},{\"tag\":71,\"data_b64\":\"BA==\"}]}"
+    assert parse_events(page, 71u32, mut out, mut next)
     assert next == 9u64
     assert out.len() == 2u64
-    assert out[0u64].tag == TAG_PROMPT && std.bytes.eq(out[0u64].data.view_of(), "add glow")
-    assert out[1u64].tag == TAG_VOICE && out[1u64].data.len() == 0u64
-
-    assert !parse_events("{\"error\":\"unauthorized\"}", mut out, mut next)
+    assert out[0u64].tag == TAG_PROMPT && std.bytes.eq(out[0u64].data.view_of()[1u64..], "add glow")
+    assert out[1u64].tag == TAG_VOICE && out[1u64].data.len() == 1u64
+    assert !parse_events("{\"next_seq\":10,\"entries\":[{\"tag\":71,\"data_b64\":\"\"}]}", 71u32, mut out, mut next)
+    assert !parse_events("{\"error\":\"unauthorized\"}", 71u32, mut out, mut next)
     assert next == 9u64
+}
+
+test "all routes accept a safe in-world name" {
+    let .Ok { value: m } = parse_options(["--mcp", "--name", "Mira"]) else { assert false; return }
+    assert m.name == "Mira"
+    assert parse_options(["--name", "Atlas_1", "--agent", "codex"]) is .Ok
+    assert parse_options(["--name", "Kiln-2", "--", "my-agent"]) is .Ok
+    assert parse_options(["--mcp", "--name", ""]) is .Err
+    assert parse_options(["--mcp", "--name", "123"]) is .Err
+    assert parse_options(["--mcp", "--name", "X'|2"]) is .Err
+    assert parse_options(["--mcp", "--name", "abcdefghijklmnopq"]) is .Err
 }
 
 test "control.json must name a port and a token that fits a header" {
@@ -103,17 +121,17 @@ test "replies, commands, and config payloads escape cleanly" {
     assert config_body("synapse.status", "idle|0|Ready") == "{\"key\":\"synapse.status\",\"value\":\"idle|0|Ready\"}"
 }
 
-priv fn line(agent: Agent, again: bool) -> str {
-    let argv: Vec<str> = agent.argv(again)
+priv fn line(agent: Agent) -> str {
+    let argv: Vec<str> = agent.argv()
     let all: str = argv[0u64].clone()
     for i in 1u64..argv.len() { all = "${all} ${argv[i]}" }
     all
 }
 
-test "a follow-up goes on with the last conversation" {
-    assert line(.Claude, true) == "claude -p --output-format text --permission-mode acceptEdits --continue"
-    assert line(.Codex, false) == "codex exec --skip-git-repo-check --sandbox workspace-write -"
-    assert line(.Codex, true) == "codex exec --skip-git-repo-check --sandbox workspace-write resume --last -"
+test "agents in the same folder never resume each other's most recent session" {
+    assert line(.Claude) == "claude -p --output-format text --permission-mode acceptEdits"
+    assert line(.Codex) == "codex exec --skip-git-repo-check --sandbox workspace-write -"
+    assert !line(.Cursor).contains("--continue") && !line(.OpenCode).contains("--continue")
 }
 
 test "a batch file goes through cmd.exe, with nothing it could expand" {
@@ -131,7 +149,7 @@ test "options need exactly one route" {
     let .Ok { value: o } = parse_options(["--mod-dir", "my mod", "--dev", "--", "aider", "--yes"]) else { assert false; return }
     assert o.mod_dir == "my mod" && o.dev && o.stt == "hex"
     let .Run { agent } = o.route else { assert false; return }
-    assert agent.argv(true).len() == 2u64
+    assert agent.argv().len() == 2u64
 
     assert parse_options(["--mod-dir", "."]) is .Err
     assert parse_options(["--agent", "claude", "--mcp"]) is .Err
@@ -176,10 +194,14 @@ test "MCP parses thread, stage, and builder tools cleanly" {
     assert bad_blk.contains("\"error\"")
 }
 
-test "an agent that knows events can subscribe, and player.prompt carries thread and stage" {
+test "MCP requests identify this agent, its mod folder, thread and stage" {
     let .Answer { line: hello } = parse_call("{\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}") else { assert false; return }
     assert hello.contains("\"supportedVersions\":[\"2026-07-28\"]") && hello.contains("io.modelcontextprotocol/events")
     assert parse_call("{\"id\":\"s\",\"method\":\"events/stream\",\"params\":{\"name\":\"player.prompt\",\"cursor\":null}}") is .Subscribe { .. }
-    let ev: str = event_line("\"s\"", "event", prompt_fields("9", "2026-12-27T10:00:00Z", "add lights", 2u32, "Castle", "Lab #1", false))
+    let prompt: PlayerPrompt = PlayerPrompt { agent: "Ivy", mod_dir: "mods\\my mod", thread_id: 2u32, title: "Castle", stage: "Lab #1", text: "add lights" }
+    let ev: str = event_line("\"s\"", "event", prompt_fields("9", "2026-12-27T10:00:00Z", prompt, false))
+    assert ev.contains("\"agent\":\"Ivy\"") && ev.contains("\"mod_dir\":\"mods\\\\my mod\"")
     assert ev.contains("\"thread_id\":2") && ev.contains("\"thread_title\":\"Castle\"") && ev.contains("\"stage\":\"Lab #1\"")
+    let input: str = prompt.brief("")
+    assert input.contains("Ivy") && input.contains("mods\\my mod") && input.ends_with("add lights\n")
 }

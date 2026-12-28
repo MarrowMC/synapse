@@ -45,6 +45,8 @@ pub enum UiAction {
     Close
     /// Toggle HUD live plate visibility.
     ToggleHud
+    /// Change agent without closing the panel.
+    SwitchAgent { slot: u64 }
     /// Send a prompt on the active thread.
     SendPrompt { text: str }
     /// Cancel the running agent task.
@@ -81,6 +83,7 @@ pub struct StudioUi {
     pub tab: StudioTab
     /// Draft text in the prompt box.
     pub prompt_draft: str
+    priv last_chat: Option<(u32, u32, u64, u64)>
     /// Selected stage preset.
     pub stage_preset: StagePreset
     /// Selected builder preset index (`0..7`).
@@ -117,6 +120,7 @@ pub fn StudioUi.new() -> StudioUi {
         hud_visible: true,
         tab: .Chat,
         prompt_draft: "",
+        last_chat: .None,
         stage_preset: .Lab,
         build_sel: 0u64,
         build_rot: 0u8,
@@ -292,7 +296,7 @@ priv fn preset_icon(key: str) -> str {
 pub fn studio_bounds(sw: f32, sh: f32, tab: StudioTab = .Chat, has_stages: bool = false) -> Option<echo.Bounds> {
     let pref_w: f32 = 276.0f32
     let pref_h: f32 = match tab {
-        .Chat => 246.0f32,
+        .Chat => 266.0f32,
         .Stages => if has_stages { 278.0f32 } else { 216.0f32 },
         .Builder => 282.0f32,
     }
@@ -305,7 +309,7 @@ pub fn studio_bounds(sw: f32, sh: f32, tab: StudioTab = .Chat, has_stages: bool 
 }
 
 /// Renders the tactile neutral-deepslate Synapse panel with zero backdrop dimming.
-pub fn StudioUi.draw_studio(mut ui: StudioUi, threads: ThreadDeck, stages: StageDeck) -> UiAction needs { marrow.Ui, marrow.WorldRead } {
+pub fn StudioUi.draw_studio(mut ui: StudioUi, contact: Contact, selected: u64, next: Option<u64>, stages: StageDeck) -> UiAction needs { marrow.Ui, marrow.WorldRead } {
     marrow.Ui.capture_mouse()
     let _: bool = marrow.Ui.set_screen_backdrop(0.0f32, 0.0f32)
     let (sw, sh): (f32, f32) = marrow.Ui.viewport()
@@ -344,13 +348,30 @@ pub fn StudioUi.draw_studio(mut ui: StudioUi, threads: ThreadDeck, stages: Stage
     let ch: f32 = ph - pad * 2.0f32
 
     match ui.tab {
-        .Chat => draw_prompt_view(mut ui, threads, stages, cx, cy, cw, ch),
+        .Chat => {
+            let name: str = contact.presence.label()
+            if next is .Some(slot) && mc_btn("syn.agent.next", "Next agent", cx + cw - 72.0f32, cy, 72.0f32, 16.0f32, false) {
+                return .SwitchAgent { slot }
+            }
+            if selected == 0u64 {
+                ui_text("syn.offline", "No agent selected", cx, cy + 4.0f32, MC_INK)
+                ui_text("syn.connect", "Start synapsed or ask your agent to", cx, cy + 26.0f32, MC_INK_2)
+                ui_text("syn.connect2", "call wait_for_player. Right-click its", cx, cy + 38.0f32, MC_INK_2)
+                ui_text("syn.connect3", "NPC to start a conversation.", cx, cy + 50.0f32, MC_INK_2)
+                return .None
+            }
+            ui_fill(cx, cy + 6.0f32, 4.0f32, 4.0f32, status_color(ui.status))
+            let title: str = "${name}  @${selected}  ·  ${status_label(ui.status, ui.elapsed_s)}"
+            ui_text_clipped("syn.agent.name", title, cx + 9.0f32, cy + 4.0f32, cw - 88.0f32, MC_INK)
+            draw_prompt_view(mut ui, contact, name, stages, cx, cy + 21.0f32, cw, ch - 21.0f32)
+        },
         .Stages => draw_stages_view(mut ui, stages, cx, cy, cw, ch),
         .Builder => draw_builder_view(mut ui, stages, cx, cy, cw, ch),
     }
 }
 
-priv fn draw_prompt_view(mut ui: StudioUi, threads: ThreadDeck, stages: StageDeck, x: f32, y: f32, w: f32, h: f32) -> UiAction needs { marrow.Ui, marrow.WorldRead } {
+priv fn draw_prompt_view(mut ui: StudioUi, contact: Contact, agent: str, stages: StageDeck, x: f32, y: f32, w: f32, h: f32) -> UiAction needs { marrow.Ui, marrow.WorldRead } {
+    let threads: ThreadDeck = contact.threads
     // Row 1: Compact thread selector strip + "+ New" stone button.
     let new_w: f32 = 42.0f32
     if mc_btn("syn.new_thread", "+ New", x + w - new_w, y, new_w, 18.0f32, false) {
@@ -385,28 +406,25 @@ priv fn draw_prompt_view(mut ui: StudioUi, threads: ThreadDeck, stages: StageDec
     ui_well(x, wy, w, wh)
 
     let area: marrow.Rect = marrow.rect(x + 4.0f32, wy + 4.0f32, w - 8.0f32, wh - 8.0f32)
-    let msgs: Vec<ThreadMsg> = match threads.index_of(threads.active_id) {
-        .Some(idx) => {
-            let copy: Vec<ThreadMsg> = Vec.new<ThreadMsg>()
-            for k in 0u64..threads.items[idx].messages.len() {
-                copy.push(ThreadMsg { role: threads.items[idx].messages[k].role, text: threads.items[idx].messages[k].text.clone() })
-            }
-            move copy
-        },
-        .None => Vec.new<ThreadMsg>(),
-    }
+    let .Some(idx) = threads.index_of(threads.active_id) else { return .None }
+    let msgs: Vec<ThreadMsg> = threads.items[idx].messages
     let wrapped: Vec<Vec<str>> = Vec.new<Vec<str>>()
     let total_h: f32 = 0.0f32
     let inner_w: f32 = area.w - 6.0f32
     for i in 0u64..msgs.len() {
         let prefix: str = match msgs[i].role {
             .Player => "You: ",
-            .Agent => "Agent: ",
+            .Agent => "${agent}: ",
             .System => "",
         }
         let rows: Vec<str> = wrap_text("${prefix}${msgs[i].text}", inner_w)
         total_h += rows.len().to_f32() * 11.0f32 + 5.0f32
         wrapped.push(move rows)
+    }
+    let view: (u32, u32, u64, u64) = (contact.presence.pid(), threads.active_id, threads.last_reply_seq, msgs.len())
+    if ui.last_chat != .Some(view) {
+        ui.last_chat = .Some(view)
+        marrow.Ui.set_scroll_offset("syn.chat", total_h - area.h)
     }
     let scroll: f32 = if total_h > area.h {
         marrow.Ui.scroll_offset("syn.chat", area, total_h, area.h, 22.0f32)
@@ -438,7 +456,7 @@ priv fn draw_prompt_view(mut ui: StudioUi, threads: ThreadDeck, stages: StageDec
     let btn_w: f32 = 46.0f32
     let box_w: f32 = w - btn_w - 6.0f32
     let input_r: marrow.Rect = marrow.rect(x, iy, box_w, 20.0f32)
-    let res: marrow.InputResult = marrow.Ui.text_edit("syn.prompt", ui.prompt_draft, "Message thread...", 400u32, input_r, 0u8)
+    let res: marrow.InputResult = marrow.Ui.text_edit("syn.prompt", ui.prompt_draft, "Message ${agent}...", 400u32, input_r, 0u8)
     ui.prompt_draft = res.value
 
     let busy: bool = ui.status == .Working || ui.status == .Hearing

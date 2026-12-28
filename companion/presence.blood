@@ -1,0 +1,51 @@
+/// One local listener per numbered place in the world.
+namespace synapsed
+
+/// Keep in sync with the mod's roster.
+pub const MAX_AGENTS: u64 = 8u64
+
+/// Names go into command words, chat and vanilla mannequin data.
+pub fn valid_agent_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 16u64 { return false }
+    for i in 0u64..name.len() {
+        let c: u8 = name.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { continue }
+        if i == 0u64 || (c != '-' && c != '_' && (c < '0' || c > '9')) { return false }
+    }
+    true
+}
+
+/// The descriptor stays open for the listener's lifetime. The OS releases it even on a crash.
+pub struct Place {
+    /// One-based slot in the local roster.
+    pub number: u64
+    priv lock: std.os.Fd
+}
+
+/// Claim a config key without racing another agent launching at the same time.
+pub fn Place.claim(dir: str) -> Result<Place, str> needs { std.sys.Fs } {
+    let root: str = std.path.join(dir, ".marrow")
+    for number in 1u64..MAX_AGENTS + 1u64 {
+        let path: str = std.path.join(root, "synapse-${number}.lock")
+        let fd: std.os.Fd = try { std.sys.Fs.open(path, .ReadWriteCreateNoFollow)? } catch {
+            std.sys.IoError { .. } => return .Err("could not open ${path}. Check the game folder permissions."),
+        }
+        let failure: Option<std.sys.IoKind> = try {
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            .None
+        } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+        if failure is .Some(kind) {
+            std.sys.Fs.close_quiet(move fd)
+            if kind != .WouldBlock { return .Err("could not lock ${path}. Use a local game folder.") }
+            continue
+        }
+        return .Ok(Place { number, lock: move fd })
+    }
+    .Err("all ${MAX_AGENTS} Synapse agents are in use. Disconnect an agent first.")
+}
+
+/// Release a place after clearing its presence in the game.
+pub fn Place.release(move place: Place) needs { std.sys.Fs } {
+    let Place { lock, .. } = move place
+    std.sys.Fs.close_quiet(move lock)
+}

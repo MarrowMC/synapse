@@ -10,8 +10,8 @@ pub struct Thread {
     pub id: u32
     /// Display title shown in chat and Synapse Studio.
     pub title: str
-    /// Whether this thread already has an active agent session to continue.
-    pub met: bool
+    priv pending: str
+    priv recent: Vec<str>
     /// Number of exchanges recorded on this thread.
     pub turns: u32
 }
@@ -24,14 +24,14 @@ pub struct ThreadStore {
     pub active_id: u32
     /// Next thread ID to allocate.
     pub next_id: u32
-    /// Monotonic sequence counter for `synapse.reply` config syncs.
+    /// Sequence number for this listener’s replies.
     pub reply_seq: u64
 }
 
 /// Starts with one default `"Main"` thread.
 pub fn ThreadStore.new() -> ThreadStore {
     let items: Vec<Thread> = Vec.new<Thread>()
-    items.push(Thread { id: 1u32, title: "Main", met: false, turns: 0u32 })
+    items.push(Thread { id: 1u32, title: "Main", pending: "", recent: Vec.new<str>(), turns: 0u32 })
     ThreadStore { items: move items, active_id: 1u32, next_id: 2u32, reply_seq: 0u64 }
 }
 
@@ -71,12 +71,7 @@ pub fn ThreadStore.create(mut store: ThreadStore, requested_id: u32, raw_title: 
         return requested_id
     }
     if store.items.len() >= MAX_THREADS {
-        let kept: Vec<Thread> = Vec.with_capacity<Thread>(MAX_THREADS)
-        for i in 1u64..store.items.len() {
-            let t: Thread = store.items[i]
-            kept.push(Thread { id: t.id, title: t.title.clone(), met: t.met, turns: t.turns })
-        }
-        store.items = move kept
+        let _ = store.items.remove(0u64) ?? return 0u32
     }
     let id: u32 = if requested_id > 0u32 {
         if requested_id >= store.next_id { store.next_id = requested_id + 1u32 }
@@ -87,7 +82,7 @@ pub fn ThreadStore.create(mut store: ThreadStore, requested_id: u32, raw_title: 
         nid
     }
     let title: str = clean_thread_title(raw_title, id)
-    store.items.push(Thread { id, title, met: false, turns: 0u32 })
+    store.items.push(Thread { id, title, pending: "", recent: Vec.new<str>(), turns: 0u32 })
     store.active_id = id
     id
 }
@@ -99,36 +94,45 @@ pub fn ThreadStore.switch_to(mut store: ThreadStore, id: u32) -> bool {
     true
 }
 
-/// Active thread's display title.
-pub fn ThreadStore.active_title(store: ThreadStore) -> str {
-    if store.index_of(store.active_id) is .Some(idx) { return store.items[idx].title.clone() }
+/// Title of the requested thread.
+pub fn ThreadStore.title(store: ThreadStore, id: u32) -> str {
+    if store.index_of(id) is .Some(idx) { return store.items[idx].title.clone() }
     "Main"
 }
 
-/// Whether the active thread already has a conversation to continue.
-pub fn ThreadStore.active_met(store: ThreadStore) -> bool {
-    if store.index_of(store.active_id) is .Some(idx) { return store.items[idx].met }
-    false
+/// Recent completed turns for stdin programs. An MCP client already owns its session.
+pub fn ThreadStore.history(store: ThreadStore, id: u32) -> str {
+    let .Some(i) = store.index_of(id) else { return "" }
+    let recent: Vec<str> = store.items[i].recent
+    if recent.len() == 0u64 { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("Previous exchanges on this thread:\n")
+    for k in 0u64..recent.len() { out.push_str(recent[k]) }
+    out.into_str_lossy()
 }
 
-/// Marks the active thread as having completed a turn.
-pub fn ThreadStore.mark_met(mut store: ThreadStore) {
-    if store.index_of(store.active_id) is .Some(idx) {
-        store.items[idx].met = true
-        store.items[idx].turns += 1u32
+/// Count a completed turn. Only the CLI needs a bounded transcript for the next process.
+pub fn ThreadStore.complete(mut store: ThreadStore, id: u32, answer: Option<str>) {
+    let .Some(i) = store.index_of(id) else { return }
+    store.items[i].turns += 1u32
+    let prompt: str = std.mem.replace<str>(mut store.items[i].pending, "")
+    if answer is .Some(text) {
+        if store.items[i].recent.len() == 4u64 { let _ = store.items[i].recent.remove(0u64) ?? "" }
+        store.items[i].recent.push("Player: ${prompt}\nAgent: ${tidy(text, REPLY_BYTES)}\n")
     }
 }
 
-/// Auto-titles an untitled active thread from its first prompt.
-pub fn ThreadStore.note_prompt(mut store: ThreadStore, text: str) {
-    if store.index_of(store.active_id) is .Some(idx) {
+/// Auto-titles an untitled thread from its first prompt.
+pub fn ThreadStore.note_prompt(mut store: ThreadStore, id: u32, text: str) {
+    if store.index_of(id) is .Some(idx) {
+        store.items[idx].pending = tidy(text, 1200u64)
         if store.items[idx].title.starts_with("Thread #") {
             store.items[idx].title = clean_thread_title(text, store.items[idx].id)
         }
     }
 }
 
-/// Encodes the thread list for `POST /config` (`synapse.threads`), capped to 250 bytes.
+/// Encodes the thread list for this listener, capped to 250 bytes.
 pub fn ThreadStore.encode_list(store: ThreadStore) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     for i in 0u64..store.items.len() {
@@ -142,10 +146,10 @@ pub fn ThreadStore.encode_list(store: ThreadStore) -> str {
     b.into_str_lossy()
 }
 
-/// Encodes a reply sync payload for `POST /config` (`synapse.reply`), capped to 250 bytes.
-pub fn ThreadStore.next_reply_sync(mut store: ThreadStore, role: str, text: str) -> str {
+/// Encodes a reply sync payload for this listener, capped to 250 bytes.
+pub fn ThreadStore.next_reply_sync(mut store: ThreadStore, id: u32, role: str, text: str) -> str {
     store.reply_seq += 1u64
-    let prefix: str = "${store.reply_seq}|${store.active_id}|${role}|"
+    let prefix: str = "${store.reply_seq}|${id}|${role}|"
     let budget: u64 = if 250u64 > prefix.len() { 250u64 - prefix.len() } else { 16u64 }
     let body: str = tidy(text, budget)
     "${prefix}${body}"
@@ -154,7 +158,7 @@ pub fn ThreadStore.next_reply_sync(mut store: ThreadStore, role: str, text: str)
 /// Formats a human-readable summary of all threads for MCP `thread_list`.
 pub fn ThreadStore.describe(store: ThreadStore) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_str("Active thread: #${store.active_id} (${store.active_title()})\n")
+    b.push_str("Active thread: #${store.active_id} (${store.title(store.active_id)})\n")
     for i in 0u64..store.items.len() {
         let th: Thread = store.items[i]
         let star: str = if th.id == store.active_id { "*" } else { " " }

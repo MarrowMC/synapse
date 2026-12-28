@@ -7,17 +7,17 @@ pub enum Job {
     /// Waiting for the player.
     Idle,
     /// Turning a recording into text.
-    Hearing,
+    Hearing { thread: u32 },
     /// The agent has a prompt.
-    Working,
+    Working { thread: u32 },
 }
 
 /// Something that happened.
 pub enum Event {
     /// The player typed a prompt.
-    Prompt { text: str }
+    Prompt { thread: u32, text: str }
     /// The player let go of the talk key after `ms` of sound.
-    Spoke { ms: u64 }
+    Spoke { thread: u32, ms: u64 }
     /// The player wants it to stop.
     Cancel
     /// The player asks what is going on.
@@ -51,43 +51,51 @@ pub struct Step {
 /// Shorter recordings are a tapped key.
 pub const MIN_SPEECH_MS: u64 = 300u64
 
+/// A turn stays on its original thread even if the player switches while the agent works.
+pub fn Job.destination(job: Job, selected: u32) -> u32 {
+    match job {
+        .Idle => selected,
+        .Hearing { thread } => thread,
+        .Working { thread } => thread,
+    }
+}
+
 /// Moves the job along.
 pub fn Job.step(mut job: Job, ev: Event) -> Step {
     match (job, ev) {
-        (.Idle, .Prompt { text }) => {
-            job = .Working
-            Step { act: .Ask { prompt: text.clone() }, chat: "", bar: "§e[synapses] working" }
+        (.Idle, .Prompt { thread, text }) => {
+            job = .Working { thread }
+            Step { act: .Ask { prompt: text.clone() }, chat: "", bar: "§eworking" }
         },
-        (.Idle, .Spoke { ms }) => {
-            if ms < MIN_SPEECH_MS { return Step { act: .Rest, chat: "", bar: "§7[synapses] hold the key while you talk" } }
-            job = .Hearing
-            Step { act: .Hear, chat: "", bar: "§e[synapses] transcribing" }
+        (.Idle, .Spoke { thread, ms }) => {
+            if ms < MIN_SPEECH_MS { return Step { act: .Rest, chat: "", bar: "§7hold the key while you talk" } }
+            job = .Hearing { thread }
+            Step { act: .Hear, chat: "", bar: "§etranscribing" }
         },
         (_, .Prompt { .. }) | (_, .Spoke { .. }) =>
-            Step { act: .Rest, chat: "§7[synapses] still busy, §f/synapses cancel§7 stops it", bar: "" },
-        (.Idle, .Cancel) | (.Idle, .Status) => Step { act: .Rest, chat: "", bar: "§7[synapses] idle" },
+            Step { act: .Rest, chat: "§7still busy, §f/synapses cancel§7 stops it", bar: "" },
+        (.Idle, .Cancel) | (.Idle, .Status) => Step { act: .Rest, chat: "", bar: "§7idle" },
         (_, .Cancel) => {
             job = .Idle
-            Step { act: .Kill, chat: "", bar: "§7[synapses] cancelled" }
+            Step { act: .Kill, chat: "", bar: "§7cancelled" }
         },
         (_, .Status) => Step { act: .Rest, chat: "", bar: busy_line(job, 0u64) },
         (.Idle, .Ended { .. }) => Step { act: .Rest, chat: "", bar: "" },
         (_, .Ended { ok: false, text }) => {
             job = .Idle
-            Step { act: .Rest, chat: "§c[synapses] ${text}", bar: "§c[synapses] failed" }
+            Step { act: .Rest, chat: "§c${text}", bar: "§cfailed" }
         },
-        (.Hearing, .Ended { text, .. }) => {
+        (.Hearing { thread }, .Ended { text, .. }) => {
             if text == "" {
                 job = .Idle
-                return Step { act: .Rest, chat: "", bar: "§7[synapses] heard nothing" }
+                return Step { act: .Rest, chat: "", bar: "§7heard nothing" }
             }
-            job = .Working
-            Step { act: .Ask { prompt: text.clone() }, chat: "§7[synapses] you said: §f${text}", bar: "§e[synapses] working" }
+            job = .Working { thread }
+            Step { act: .Ask { prompt: text.clone() }, chat: "§7you said: §f${text}", bar: "§eworking" }
         },
-        (.Working, .Ended { text, .. }) => {
+        (.Working { .. }, .Ended { .. }) => {
             job = .Idle
-            let said: str = if text == "" { "done" } else { text }
-            Step { act: .Rest, chat: "§a[synapses] §f${said}", bar: "§a[synapses] ready" }
+            Step { act: .Rest, chat: "", bar: "§aready" }
         },
     }
 }
@@ -96,8 +104,8 @@ pub fn Job.step(mut job: Job, ev: Event) -> Step {
 pub fn busy_line(job: Job, seconds: u64) -> str {
     let what: str = match job {
         .Idle => return "",
-        .Hearing => "transcribing",
-        .Working => "working",
+        .Hearing { .. } => "transcribing",
+        .Working { .. } => "working",
     }
-    if seconds == 0u64 { "§e[synapses] ${what}" } else { "§e[synapses] ${what} §7${seconds}s" }
+    if seconds == 0u64 { "§e${what}" } else { "§e${what} §7${seconds}s" }
 }

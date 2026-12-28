@@ -1,11 +1,11 @@
 Mod {
     id: "synapse"
     name: "Synapse"
-    version: "0.2.1"
+    version: "0.2.2"
     side: .Both
     sdk: "^0.3.8"
     mc: ["26.4.1"]
     caps: [.Input, .Hud, .Mic, .Net, .WorldRead, .WorldWrite]
-    hooks: [.Shutdown, .ClientCommand, .ClientTick, .Input, .Hud2d, .ConfigReload, .ServerTick, .CommandExec]
+    hooks: [.Shutdown, .ClientCommand, .ClientTick, .Input, .Hud2d, .ConfigReload, .ServerTick, .CommandExec, .EntityInteract, .PlayerLeave]
     deps: ["echo"]
 }

@@ -1,0 +1,174 @@
+/// Local listeners. Client and integrated server read the same small presence records.
+namespace synapse
+
+/// One slot for each companion with a lock in the game's .marrow folder.
+pub const MAX_AGENTS: u64 = 8u64
+
+priv const TIMEOUT_NS: u64 = 12_000_000_000u64
+
+/// A disconnected slot keeps the last pulse so an unrelated config update cannot revive it.
+pub enum Presence {
+    /// No listener.
+    Away { last: str }
+    /// A named listener with a live return address.
+    Here { pid: u32, name: str, last: str, until: u64 }
+}
+
+/// Return address used by Marrow's dev event tag filter. Zero never receives instructions.
+pub fn Presence.pid(p: Presence) -> u32 {
+    match p { .Away { .. } => 0u32, .Here { pid, .. } => pid }
+}
+
+/// Name displayed on the mannequin and in chat.
+pub fn Presence.label(p: Presence) -> str {
+    match p { .Away { .. } => "No agent", .Here { name, .. } => name.clone() }
+}
+
+priv fn valid_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 16u64 { return false }
+    for i in 0u64..name.len() {
+        let c: u8 = name.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { continue }
+        if i == 0u64 || (c != '-' && c != '_' && (c < '0' || c > '9')) { return false }
+    }
+    true
+}
+
+priv fn parse_presence(raw: str, now: u64) -> Presence {
+    if raw == "" { return .Away { last: "" } }
+    let parts: Vec<str> = raw.split("|")
+    if parts.len() == 3u64 && valid_name(parts[1u64]) && parts[2u64] != "" {
+        let pid: u32 = try { std.num.parse_u32(parts[0u64])? } catch {
+            std.Malformed { .. } => 0u32,
+            std.Overflow { .. } => 0u32,
+        }
+        if pid > 0u32 {
+            return .Here { pid, name: parts[1u64].clone(), last: raw.clone(), until: now + TIMEOUT_NS }
+        }
+    }
+    .Away { last: raw.clone() }
+}
+
+/// Refresh a lease only on a new pulse. A clean exit publishes the empty string.
+pub fn Presence.refresh(mut p: Presence, raw: str, now: u64) {
+    let changed: bool = match p {
+        .Away { last } => last != raw,
+        .Here { last, .. } => last != raw,
+    }
+    if changed { p = parse_presence(raw, now) }
+    p.expire(now)
+}
+
+/// Retire a crashed listener even if there are no more config changes.
+pub fn Presence.expire(mut p: Presence, now: u64) {
+    if p is .Here { last, until, .. } && now >= until { p = .Away { last: last.clone() } }
+}
+
+/// A conversation and draft belong to one listener. Index zero is the disconnected view.
+pub struct Contact {
+    /// Listener identity and lifetime.
+    pub presence: Presence
+    /// This listener's conversations.
+    pub threads: ThreadDeck
+    /// Text saved when the player selects another agent.
+    pub draft: str
+}
+
+/// Start with an empty local roster.
+pub fn contacts_new() -> Vec<Contact> {
+    let contacts: Vec<Contact> = Vec.with_capacity<Contact>(MAX_AGENTS + 1u64)
+    for _ in 0u64..MAX_AGENTS + 1u64 {
+        contacts.push(Contact { presence: .Away { last: "" }, threads: ThreadDeck.new(), draft: "" })
+    }
+    contacts
+}
+
+/// Switch the Studio, command and voice destination together.
+pub fn Synapse.select_agent(mut m: Synapse, slot: u64) needs { marrow.Core } {
+    if m.selected != slot {
+        m.contacts[m.selected].draft = std.mem.replace<str>(mut m.ui.prompt_draft, "")
+        m.ui.prompt_draft = std.mem.replace<str>(mut m.contacts[slot].draft, "")
+        m.selected = slot
+    }
+    let pid: u32 = m.contacts[slot].presence.pid()
+    m.ui.status = .Idle
+    m.ui.elapsed_s = 0u32
+    if pid != 0u32 { m.ui.sync_status(marrow.Core.cfg_get_str("synapse.${pid}.status", "")) }
+}
+
+/// Look up an exact name or a one-based slot. Ambiguous names never send a prompt.
+pub fn Synapse.find_agent(m: Synapse, query: str) -> Option<u64> needs { marrow.Ui } {
+    let q: str = ascii_lower(query)
+    let found: Option<u64> = .None
+    for i in 1u64..m.contacts.len() {
+        if m.contacts[i].presence is .Here { name, .. } && (q == ascii_lower(name) || q == "${i}") {
+            if found is .Some(_) {
+                chat("§c[synapses] More than one ${query}. Use a number from /synapses agents.")
+                return .None
+            }
+            found = .Some(i)
+        }
+    }
+    if found is .None { chat("§c[synapses] No agent @${query}. Try /synapses agents.") }
+    found
+}
+
+/// Show who can hear the player.
+pub fn Synapse.list_agents(m: Synapse) needs { marrow.Ui } {
+    let count: u64 = 0u64
+    for i in 1u64..m.contacts.len() {
+        if m.contacts[i].presence is .Here { name, .. } {
+            let mark: str = if i == m.selected { "§a*" } else { "§7 " }
+            chat("${mark} @${i}  §f${name} §7· #${m.contacts[i].threads.active_id} ${m.contacts[i].threads.active_title()}")
+            count += 1u64
+        }
+    }
+    if count == 0u64 { chat(NO_LISTENER) }
+    else { chat("§7Right-click an agent or type §f/synapses @name <message>") }
+}
+
+/// Next live agent in seat order, skipping the current one and empty slots.
+@budget(max_heap_allocs: 0)
+pub fn Synapse.next_agent(m: Synapse) -> Option<u64> {
+    for step in 0u64..MAX_AGENTS {
+        let i: u64 = (m.selected + step) % MAX_AGENTS + 1u64
+        if i != m.selected && m.contacts[i].presence.pid() != 0u32 { return .Some(i) }
+    }
+    .None
+}
+
+/// Read scoped updates even for a background agent. Only the selected one owns the HUD.
+pub fn Synapse.sync_agents(mut m: Synapse, dirty: bool) needs { marrow.Core, marrow.Ui } {
+    let now: u64 = marrow.Core.monotonic_ns()
+    let first: u64 = 0u64
+    let any_before: bool = false
+    for i in 1u64..m.contacts.len() {
+        let old: u32 = m.contacts[i].presence.pid()
+        if old != 0u32 { any_before = true }
+        if dirty {
+            m.contacts[i].presence.refresh(marrow.Core.cfg_get_str("synapse.agent.${i}", ""), now)
+        } else {
+            m.contacts[i].presence.expire(now)
+        }
+        let pid: u32 = m.contacts[i].presence.pid()
+        if pid != old {
+            if i == m.selected {
+                m.select_agent(0u64)
+                chat("§7[synapses] Your agent disconnected. Use /synapses agents to choose another.")
+            }
+            m.contacts[i].threads = ThreadDeck.new()
+            m.contacts[i].draft = ""
+            if pid != 0u32 {
+                chat("§a[synapses] §f${m.contacts[i].presence.label()} joined. §7Right-click or use /synapses @${i}")
+            }
+        }
+        if pid == 0u32 { continue }
+        if first == 0u64 { first = i }
+        if dirty {
+            m.contacts[i].threads.sync_list(marrow.Core.cfg_get_str("synapse.${pid}.threads", ""))
+            m.contacts[i].threads.sync_reply(marrow.Core.cfg_get_str("synapse.${pid}.reply", ""))
+        }
+    }
+    if !any_before && first != 0u64 { m.select_agent(first) }
+    else if dirty && m.selected != 0u64 && m.talk == .Idle { m.select_agent(m.selected) }
+}

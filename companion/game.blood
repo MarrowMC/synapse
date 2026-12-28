@@ -15,7 +15,7 @@ pub struct Game {
 pub struct Sent {
     /// What it is, `synapse.TAG_*`.
     pub tag: u32
-    /// Its bytes.
+    /// Wire bytes with the event kind in byte zero.
     pub data: Vec<u8>
 }
 
@@ -63,20 +63,23 @@ pub fn Game.find(dir: str) -> Option<Game> needs { std.sys.Fs, std.sys.Net } {
     let .Some(g) = parse_control(raw) else { return .None }
     let .Some(body) = g.ask("GET", "/dev-events?since=${std.u64.MAX}&limit=1", "") else { return .None }
     let skipped: Vec<Sent> = Vec.new<Sent>()
-    if !parse_events(body, mut skipped, mut g.next) { return .None }
+    if !parse_events(body, 0u32, mut skipped, mut g.next) { return .None }
     .Some(move g)
 }
 
 /// Reads one `/dev-events` page into `out` and moves `next` past it.
-pub fn parse_events(body: str, mut out: Vec<Sent>, mut next: u64) -> bool {
+pub fn parse_events(body: str, recipient: u32, mut out: Vec<Sent>, mut next: u64) -> bool {
     try {
         let root: std.json.Cursor = std.json.Cursor.new(body)
         let after: u64 = root.field("next_seq")?.as_u64()?
         let entries: std.json.Cursor = root.field("entries")?
         while entries.next_elem()? is .Some(e) {
-            let tag: u64 = e.field("tag")?.as_u64()?
+            if recipient == 0u32 || e.field("tag")?.as_u64()? != recipient.to_u64() { continue }
             let text: str = e.field("data_b64")?.as_str()?
-            out.push(Sent { tag: tag.to_u32(), data: std.enc.base64_decode_vec(text, .Standard)? })
+            let data: Vec<u8> = std.enc.base64_decode_vec(text, .Standard)?
+            if data.len() == 0u64 { return false }
+            let tag: u32 = data[0u64].to_u32()
+            out.push(Sent { tag, data: move data })
         }
         next = after
         true
@@ -87,12 +90,12 @@ pub fn parse_events(body: str, mut out: Vec<Sent>, mut next: u64) -> bool {
 }
 
 /// Reads what the mod sent since the last call. `false` when the game is gone.
-pub fn Game.listen(mut g: Game, mut out: Vec<Sent>) -> bool needs { std.sys.Net } {
+pub fn Game.listen(mut g: Game, recipient: u32, mut out: Vec<Sent>) -> bool needs { std.sys.Net } {
     loop {
         let from: u64 = g.next
         let had: u64 = out.len()
-        let .Some(body) = g.ask("GET", "/dev-events?mod=synapse&limit=${PAGE}&since=${from}", "") else { return false }
-        if !parse_events(body, mut out, mut g.next) { return false }
+        let .Some(body) = g.ask("GET", "/dev-events?mod=synapse&tag=${recipient}&limit=${PAGE}&since=${from}", "") else { return false }
+        if !parse_events(body, recipient, mut out, mut g.next) { return false }
         if out.len() - had < PAGE { return true }
     }
 }

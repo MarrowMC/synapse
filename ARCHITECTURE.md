@@ -1,38 +1,52 @@
 # How Synapse works
 
 ```text
- Minecraft + Synapse mod (Echo UI + Builder)        synapsed
- /synapses, [J] Studio, hold [R]  -- dev_emit --->  GET /dev-events (200 ms)
+ Minecraft + Synapse mod (Echo UI + Builder)        one synapsed per agent
+ right-click NPC, /synapses, [J], [R] --dev_emit->  GET /dev-events (200 ms)
                                                     |-- hex transcribe <wav>
                                                     |-- coding agent (stdin) or MCP
                                                     |-- marrow dev --json (--dev)
- Echo Studio UI + HUD sync  <--- POST /config ----  thread, status, stage, reply sync
+ NPCs, Studio and HUD       <--- POST /config ----  presence, threads, status, stages, replies
  chat + /synapses_exec      <--- POST /act -------  local_msg, cmd (stages & builds)
 ```
 
-All communication stays on `127.0.0.1` through Marrow's built-in control server (`<game>/.marrow/control.json`). The mod opens no socket, reads no file, and never polls.
+The companion talks to Marrow's control server on `127.0.0.1` using `<game>/.marrow/control.json`. The mod opens no sockets or files. The configured coding agent controls its own network access and file permissions.
+
+## One NPC for each listener
+
+1. A command-line companion joins when it finds the game. An MCP companion first waits for `reply`, `wait_for_player` or a `player.prompt` subscription. Discovery alone creates no NPC.
+2. The companion takes a nonblocking OS lock on one of eight `.marrow/synapse-N.lock` files. It writes `pid|name|pulse` to `synapse.agent.N` every four seconds. The lock lasts until the process closes the descriptor or exits. The file may remain.
+3. The client and integrated server read the same config in separate state domains. A changed pulse renews the slot for 12 seconds. Clearing it disconnects immediately. Re-reading a stale value cannot renew it. The client keeps a thread deck and a draft per listener. A replacement process gets a fresh deck.
+4. The server spawns a named vanilla mannequin in open space. It checks distance and facing twice per second and on registration changes. It moves the NPC when the player travels more than eight blocks. A mod-scoped marker distinguishes an orphan reloaded with a chunk from a player-made mannequin, even one with the same name.
+5. The server checks the interacting player's UUID and the tracked entity before sending `talk|slot|pid` to the owner. The client checks the slot still belongs to that process before opening Studio. No player text or audio travels in this packet.
+6. `synapse.<pid>.threads`, `.reply` and `.status` update each listener's conversation independently. Replies also use `POST /act` with `local_msg` for local chat. Stages and builds belong to the shared world.
 
 ## Mod layout (`pack/mods/synapse` + `pack/mods/echo`)
 
 | File | Role |
 | --- | --- |
-| `command.blood` | `/synapses` parser (`/synapse`, `/syn` aliases kept; `/ai` removed) and wire tags |
+| `command.blood` | `/synapses` parser, agent addresses and message kinds |
+| `agents.blood` | Presence expiry, agent selection and per-agent Studio state |
+| `npc.blood` | Mannequin spawn, follow, ownership checks and removal |
 | `threads.blood` | Client multi-thread deck, auto-titling, transcript history, and `POST /config` sync |
 | `stages.blood` | Isolated 48x32x48 sky-grid workspace cubes (`lab`, `grass`, `studio`, `night`, `arena`, `void`) |
 | `builder.blood` | Dedicated mega-structure engine: 8 presets, Echo Blueprint previews, declarative spec DSL, chunked tick-paced `WorldWrite` queue, rotation, and undo |
 | `hud.blood` | Minimalist Marrow Design Bible live activity plate (`Widget`, `HudProfile`, `Signal`, hidden when idle) and shared deepslate primitives |
 | `studio_ui.blood` | Tactile neutral-deepslate Synapse panel (`Panel`, `Insets`, `Blueprint`, `Ui.item`) with scrollable thread chat, Stages, and Build tabs |
-| `lib.blood` | Marrow hooks, push-to-talk state machine, client/server `Net` bridge, and `/synapses_exec` server dispatch |
+| `lib.blood` | Marrow hooks, push-to-talk state machine and client/server `Net` bridge |
+| `server.blood` | Server execution of stage and build operations |
 
 ### Mod to companion (`Core.dev_emit`)
 
-| Tag | Payload |
+The Marrow event tag is the addressed companion's process ID. Byte zero of the payload is the message kind below. Each companion filters by mod and tag on `GET /dev-events` and checks the returned tag again before decoding. The game pins the recipient and thread when the talk key goes down. The companion keeps that thread through transcription, work and reply.
+
+| Kind | Remaining bytes |
 | --- | --- |
 | 1 prompt | `<thread_id>\|<UTF-8 text>` |
 | 2 cancel | |
 | 3 status | |
 | 4 voice | 48 kHz mono little-endian `i16`. An empty payload starts a recording |
-| 5 voice end | |
+| 5 voice end | Original `<thread_id>` in decimal ASCII |
 | 6 thread new | `<thread_id>\|<title>` |
 | 7 thread switch | `<thread_id>` |
 | 8 stage op | `stage_new\|stage_tp\|stage_reset\|stage_clear\|stage_env\|...` |
@@ -48,7 +62,8 @@ All communication stays on `127.0.0.1` through Marrow's built-in control server 
 
 | File | Role |
 | --- | --- |
-| `threads.blood` | Multi-thread conversation store and per-thread session state |
+| `presence.blood` | NPC name validation and exclusive slot locks |
+| `threads.blood` | Thread titles, reply sequence and up to four completed exchanges per thread for stdin agents |
 | `stages.blood` | Workspace stage registry and scene environment commands |
 | `builder.blood` | JSON build primitive validator and declarative spec compiler |
 | `job.blood` | Pure job state machine (`Idle`, `Hearing`, `Working`) |
@@ -57,3 +72,5 @@ All communication stays on `127.0.0.1` through Marrow's built-in control server 
 | `game.blood` | Marrow control server client (`/dev-events`, `/act`, `/config`) and WAV writer |
 | `mcp.blood` | JSON-RPC 2.0 MCP server and MCP Events (`player.prompt`) |
 | `main.blood` | CLI options and main loop |
+
+An MCP agent stays in its own session. The event and the wait tool include the NPC name, mod folder, thread and stage. A launched command runs in the mod folder and receives its own thread history and current request on stdin. Provider-wide resume flags could attach to another agent's last session in that folder.
