@@ -20,7 +20,9 @@ All communication stays on `127.0.0.1` through Marrow's built-in control server 
 | `threads.blood` | Client multi-thread deck, auto-titling, transcript history, and `POST /config` sync |
 | `stages.blood` | Isolated 48x32x48 sky-grid workspace cubes (`lab`, `grass`, `studio`, `night`, `arena`, `void`) |
 | `builder.blood` | Dedicated mega-structure engine: 8 presets, Echo Blueprint previews, declarative spec DSL, chunked tick-paced `WorldWrite` queue, rotation, and undo |
-| `studio_ui.blood` | Echo-powered Synapse Studio screen (`Panel`, `Insets`, `Blueprint`) and live HUD dock (`Widget`, `HudProfile`, `Signal`) |
+| `preview.blood` | Client-side 3D miniature voxelizer feeding Marrow's `Gpu.block_scene_upsert` and `Ui.block_scene` for live rotating Builder previews |
+| `hud.blood` | Minimalist Echo HUD telemetry strip (`Widget`, `HudProfile`, `Signal`) and shared UI drawing primitives |
+| `studio_ui.blood` | Echo-powered right-docked spatial Workbench (`Panel`, `Insets`, `Blueprint`, `Ui.block_scene`, `Ui.item`) |
 | `lib.blood` | Marrow hooks, push-to-talk state machine, client/server `Net` bridge, and `/synapses_exec` server dispatch |
 
 ### Mod to companion (`Core.dev_emit`)

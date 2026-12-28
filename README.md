@@ -47,12 +47,12 @@ The primary command is `/synapses`. `/synapse` and `/syn` remain as aliases; `/a
 | `/synapses hud` | Toggle the Echo HUD dock |
 | `/synapses status` / `/synapses cancel` | Check status or cancel the running request |
 
-## Echo Studio UI and HUD
+## Echo Spatial Workbench and HUD
 
-Synapse uses Echo's `Panel`, `Insets`, `Widget`, `HudProfile`, `Signal`, and `Blueprint` APIs:
+Synapse uses Echo's `Panel`, `Insets`, `Widget`, `HudProfile`, `Signal`, and `Blueprint` APIs, paired with Marrow's `Ui.block_scene` and `Ui.item`:
 
-- **Live HUD Dock:** shows agent state (`READY`, `WORKING`, `LISTENING`, `RELOADING`), active thread, active stage, live mega-builder progress bar, and `[J] Studio / [R] Talk` hints.
-- **Synapse Studio (`J` or `/synapses`):** left thread rail with `+ New Thread`, Chat tab with scrollable transcript and composer, Stages tab for one-click workspace cube creation and teleporting, and Builder tab with compiled Echo Blueprint material inspection, 90-degree rotation, one-click building, and Undo.
+- **Minimal HUD Strip:** compact Echo HUD pill showing live agent state (`READY`, `WORKING`, `LISTENING`, `RELOADING`), active thread, active stage, live mega-builder progress bar, and crisp `[J]` / `[R]` keycap badges.
+- **Right-Docked Spatial Workbench (`J` or `/synapses`):** slides in along the right edge with zero screen dimming so the live Minecraft world stays bright and unobstructed beside you. Includes horizontal thread pills + `+`, live `@here` coordinate injection for world-aware prompts, pixel-measured word-wrapped chat cards, visual 2x3 Stage cards with 3D block icons and atmosphere bar, and a Builder tab with a live rotating 3D Renderpearl structure preview, real 3D material icons with tooltips, 90-degree rotation, one-click building, and Undo.
 
 ## Any agent
 

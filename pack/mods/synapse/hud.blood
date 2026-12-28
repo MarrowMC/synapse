@@ -1,0 +1,182 @@
+/// Minimalist Echo HUD telemetry strip and shared UI drawing primitives for Synapse.
+namespace synapse
+
+/// Value sampled once per frame by `echo.Signal<HudReading>`.
+@derive(Copy, Eq)
+pub struct HudReading {
+    /// Current agent status.
+    pub status: AgentStatus
+    /// Active thread ID.
+    pub thread_id: u32
+    /// Active stage ID (`0` when none).
+    pub stage_id: u32
+    /// Elapsed seconds for the active job.
+    pub elapsed_s: u32
+    /// Builder progress percentage (`0..=100`, `0` when idle).
+    pub build_pct: u32
+}
+
+priv const HUD_BG: u32 = 0x0B1017CCu32
+priv const HUD_EDGE: u32 = 0x05080DFFu32
+priv const HUD_BORDER: u32 = 0x2B3B4AFFu32
+priv const HUD_BEVEL_HI: u32 = 0x455C70FFu32
+priv const HUD_BEVEL_LO: u32 = 0x0A0F15FFu32
+priv const HUD_WELL: u32 = 0x090D13F2u32
+priv const HUD_INK: u32 = 0xF0F6FAFFu32
+priv const HUD_MUTED: u32 = 0x90A6B6FFu32
+priv const HUD_DIM: u32 = 0x647A8AFFu32
+priv const HUD_MINT: u32 = 0x6DE6C2FFu32
+priv const HUD_GOLD: u32 = 0xFFD27DFFu32
+priv const HUD_CYAN: u32 = 0x6AD4FFFFu32
+priv const HUD_CORAL: u32 = 0xFF7888FFu32
+
+/// Echo widget identity for the Synapse HUD strip.
+pub fn dock_key() -> echo.Ref {
+    echo.Ref { id: "synapse:studio_dock", kind: "synapse:hud", version: 1u32 }
+}
+
+/// Default anchor for the Synapse HUD strip (top-right).
+pub fn dock_default_widget() -> echo.Widget {
+    echo.Widget { horizontal: .End, vertical: .Start, scale: 100u32, visible: true }
+}
+
+/// Accent color for an `AgentStatus`.
+pub fn status_color(s: AgentStatus) -> u32 {
+    match s {
+        .Idle => HUD_MINT,
+        .Listening => HUD_CYAN,
+        .Hearing => HUD_GOLD,
+        .Working => HUD_GOLD,
+        .Building => HUD_CYAN,
+        .Failed => HUD_CORAL,
+    }
+}
+
+/// Short uppercase badge text for an `AgentStatus`.
+pub fn status_label(s: AgentStatus, elapsed_s: u32) -> str {
+    match s {
+        .Idle => "READY",
+        .Listening => "LISTENING",
+        .Hearing => if elapsed_s > 0u32 { "HEARING ${elapsed_s}s" } else { "HEARING" },
+        .Working => if elapsed_s > 0u32 { "WORKING ${elapsed_s}s" } else { "WORKING" },
+        .Building => "RELOADING",
+        .Failed => "ERROR",
+    }
+}
+
+/// Draws a solid RGBA8 rectangle.
+pub fn ui_fill(x: f32, y: f32, w: f32, h: f32, color: u32) needs { marrow.Ui } {
+    if w <= 0.0f32 || h <= 0.0f32 { return }
+    marrow.Ui.surface(marrow.rect(x, y, w, h), marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT, rgba0: color, rgba1: 0u32,
+        radius_px: 0, border_half_px: 0, uv: (0, 0, 0, 0), aux: (0, 0, 0, 0), flags: 0u8,
+    })
+}
+
+/// Draws a beveled 1px frame.
+pub fn ui_frame(x: f32, y: f32, w: f32, h: f32, face: u32, hi: u32, lo: u32) needs { marrow.Ui } {
+    ui_fill(x, y, w, h, face)
+    ui_fill(x, y, w, 1.0f32, hi)
+    ui_fill(x, y, 1.0f32, h, hi)
+    ui_fill(x, y + h - 1.0f32, w, 1.0f32, lo)
+    ui_fill(x + w - 1.0f32, y, 1.0f32, h, lo)
+}
+
+/// Draws a shadowed single-line glyph run.
+pub fn ui_text(id: str, text: str, x: f32, y: f32, color: u32) needs { marrow.Ui } {
+    marrow.Ui.glyph_run(id, text, x, y, 0u8, 1.0f32, color, marrow.GLYPH_FLAG_SHADOW)
+}
+
+/// Draws a shadowed single-line glyph run clipped to `w` pixels.
+pub fn ui_text_clipped(id: str, text: str, x: f32, y: f32, w: f32, color: u32) needs { marrow.Ui } {
+    if w <= 2.0f32 { return }
+    marrow.Ui.push_clip(marrow.rect(x, y, w, 11.0f32))
+    ui_text(id, text, x, y, color)
+    marrow.Ui.pop_clip()
+}
+
+/// Draws a miniature beveled keycap badge and returns its width in pixels.
+pub fn ui_keycap(id: str, key: str, x: f32, y: f32) -> f32 needs { marrow.Ui } {
+    let tw: f32 = marrow.Ui.measure_text(key, 0u8, 1.0f32, 0u8)
+    let w: f32 = std.f32.ceil(tw) + 7.0f32
+    ui_fill(x, y, w, 12.0f32, HUD_EDGE)
+    ui_frame(x + 1.0f32, y + 1.0f32, w - 2.0f32, 10.0f32, 0x1D2834FFu32, HUD_BEVEL_HI, HUD_BEVEL_LO)
+    ui_text(id, key, x + 3.5f32, y + 2.0f32, HUD_INK)
+    w
+}
+
+/// Renders the refined, low-profile Echo HUD telemetry strip during active gameplay.
+pub fn StudioUi.draw_hud_dock(mut ui: StudioUi, threads: ThreadDeck, stages: StageDeck) needs { marrow.Ui } {
+    if !ui.hud_visible { return }
+    ui.frame += 1u64
+    let pct: u32 = if ui.build_total > 0u64 && ui.build_placed < ui.build_total {
+        std.num.min(100u64, (ui.build_placed * 100u64) / ui.build_total).to_u32()
+    } else {
+        0u32
+    }
+    let reading: HudReading = HudReading {
+        status: ui.status,
+        thread_id: threads.active_id,
+        stage_id: stages.active_id,
+        elapsed_s: ui.elapsed_s,
+        build_pct: pct,
+    }
+    let cur: HudReading = match ui.hud_signal.take() {
+        .Some(sig) => {
+            let _: bool = sig.sample(ui.frame, || .Some(reading))
+            let val: HudReading = if sig.read(ui.frame) is .Some(v) {
+                HudReading { status: v.status, thread_id: v.thread_id, stage_id: v.stage_id, elapsed_s: v.elapsed_s, build_pct: v.build_pct }
+            } else {
+                reading
+            }
+            ui.hud_signal = .Some(move sig)
+            val
+        },
+        .None => reading,
+    }
+
+    let (sw, sh): (f32, f32) = marrow.Ui.viewport()
+    let safe: echo.Insets = echo.Insets { left: 8.0f32, top: 8.0f32, right: 8.0f32, bottom: 48.0f32 }
+    let has_bar: bool = cur.build_pct > 0u32 && cur.build_pct < 100u32
+    let h: f32 = if has_bar { 56.0f32 } else { 44.0f32 }
+    let panel: echo.Panel = echo.Panel { width: 172.0f32, height: h, min_width: 136.0f32, min_height: h }
+    let widget: echo.Widget = match ui.hud_profile {
+        .Some(prof) => prof.get(dock_key(), dock_default_widget()),
+        .None => dock_default_widget(),
+    }
+    let .Some(r) = widget.place(sw, sh, panel, safe) else { return }
+
+    let accent: u32 = status_color(cur.status)
+    ui_fill(r.x - 1.0f32, r.y - 1.0f32, r.w + 2.0f32, r.h + 2.0f32, HUD_EDGE)
+    ui_fill(r.x, r.y, r.w, r.h, HUD_BG)
+    ui_fill(r.x, r.y, 2.0f32, r.h, accent)
+    ui_fill(r.x + 2.0f32, r.y, r.w - 2.0f32, 1.0f32, HUD_BORDER)
+
+    let lx: f32 = r.x + 8.0f32
+    let lw: f32 = r.w - 14.0f32
+    ui_fill(lx, r.y + 7.0f32, 4.0f32, 4.0f32, accent)
+    ui_text("hud.title", "SYNAPSES", lx + 8.0f32, r.y + 5.0f32, HUD_INK)
+    let badge: str = status_label(cur.status, cur.elapsed_s)
+    let bw_txt: f32 = marrow.Ui.measure_text(badge, 0u8, 1.0f32, 0u8)
+    ui_text("hud.state", badge, r.x + r.w - bw_txt - 6.0f32, r.y + 5.0f32, accent)
+
+    let stage_txt: str = match stages.active() {
+        .Some(st) => st.name,
+        .None => "Overworld",
+    }
+    ui_text_clipped("hud.ctx", "#${cur.thread_id} ${threads.active_title()}  |  ${stage_txt}", lx, r.y + 17.0f32, lw, HUD_MUTED)
+
+    if has_bar {
+        let by: f32 = r.y + 30.0f32
+        ui_fill(lx, by, lw, 5.0f32, HUD_WELL)
+        ui_fill(lx, by, std.f32.floor(lw * cur.build_pct.to_f32() / 100.0f32), 5.0f32, HUD_CYAN)
+        ui_text_clipped("hud.build", "${ui.build_name}  ${cur.build_pct}%", lx, r.y + 39.0f32, lw, HUD_CYAN)
+    } else {
+        let ky: f32 = r.y + 28.0f32
+        let w1: f32 = ui_keycap("hud.kj", "J", lx, ky)
+        ui_text("hud.lj", "Workbench", lx + w1 + 4.0f32, ky + 2.0f32, HUD_DIM)
+        let rx: f32 = lx + w1 + 58.0f32
+        let w2: f32 = ui_keycap("hud.kr", "R", rx, ky)
+        ui_text("hud.lr", "Talk", rx + w2 + 4.0f32, ky + 2.0f32, HUD_DIM)
+    }
+}
