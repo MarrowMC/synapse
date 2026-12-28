@@ -161,7 +161,12 @@ priv fn Daemon.handle(mut d: Daemon, ev: Event) needs { std.sys.Clock, std.sys.E
         d.since = std.sys.Clock.now()
         d.reminded = d.since
     }
-    d.show(step.chat, "system")
+    let chat_line: str = if was == .Working && ended_reply != "" && !ended_reply.starts_with("Error: ") {
+        "§a[synapses #${d.threads.active_id}] §f${ended_reply}"
+    } else {
+        step.chat
+    }
+    d.show(chat_line, "system")
     d.show(step.bar, "actionbar")
     if ended_reply != "" {
         let sync: str = d.threads.next_reply_sync(if was == .Working { "agent" } else { "system" }, ended_reply)
@@ -378,7 +383,7 @@ priv fn Daemon.answer_call(mut d: Daemon, call: Call) -> bool needs { std.sys.Cl
                 d.threads.mark_met()
                 d.handle(.Ended { ok: true, text: said })
             } else {
-                d.show("§a[synapses] §f${said}", "system")
+                d.show("§a[synapses #${d.threads.active_id}] §f${said}", "system")
                 let sync: str = d.threads.next_reply_sync("agent", said)
                 d.push_cfg("synapse.reply", sync)
             }

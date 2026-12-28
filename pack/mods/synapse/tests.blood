@@ -32,6 +32,12 @@ test "commands match /synapses plus /synapse and /syn aliases, while /ai is remo
     assert parse_command("synapses stop") is .Some(.Cancel)
     assert parse_command("synapses new Castle Test") is .Some(.ThreadNew { title: "Castle Test" })
     assert parse_command("synapses thread 2") is .Some(.ThreadSwitch { query: "2" })
+    assert parse_command("synapses #2") is .Some(.ThreadSwitch { query: "2" })
+    assert parse_command("synapses history") is .Some(.ThreadHistory)
+    match parse_command("synapses #2 add warm fog") {
+        .Some(.PromptThread { id, text }) => assert id == 2u32 && text == "add warm fog",
+        _ => assert false,
+    }
     assert parse_command("synapses stage new studio Film Set") is .Some(.StageNew { preset: "studio", name: "Film Set" })
     assert parse_command("synapses cube tp 1") is .Some(.StageTeleport { query: "1" })
     assert parse_command("synapses build citadel 90") is .Some(.BuildPreset { preset: "citadel", rot: 1u8 })

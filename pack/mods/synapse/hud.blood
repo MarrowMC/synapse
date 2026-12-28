@@ -1,4 +1,7 @@
-/// Minimalist Echo HUD telemetry strip and shared UI drawing primitives for Synapse.
+/// Minimalist Marrow Design Bible HUD plate and shared deepslate UI primitives.
+///
+/// Follows Marrow's neutral deepslate + bone palette with one Marrow crimson accent.
+/// Stays completely invisible when idle so the Minecraft world stays unobstructed.
 namespace synapse
 
 /// Value sampled once per frame by `echo.Signal<HudReading>`.
@@ -16,55 +19,98 @@ pub struct HudReading {
     pub build_pct: u32
 }
 
-priv const HUD_BG: u32 = 0x0B1017CCu32
-priv const HUD_EDGE: u32 = 0x05080DFFu32
-priv const HUD_BORDER: u32 = 0x2B3B4AFFu32
-priv const HUD_BEVEL_HI: u32 = 0x455C70FFu32
-priv const HUD_BEVEL_LO: u32 = 0x0A0F15FFu32
-priv const HUD_WELL: u32 = 0x090D13F2u32
-priv const HUD_INK: u32 = 0xF0F6FAFFu32
-priv const HUD_MUTED: u32 = 0x90A6B6FFu32
-priv const HUD_DIM: u32 = 0x647A8AFFu32
-priv const HUD_MINT: u32 = 0x6DE6C2FFu32
-priv const HUD_GOLD: u32 = 0xFFD27DFFu32
-priv const HUD_CYAN: u32 = 0x6AD4FFFFu32
-priv const HUD_CORAL: u32 = 0xFF7888FFu32
+/// Strictly achromatic neutral deepslate, bone ink, and Marrow crimson tokens (RGBA8).
+pub const MC_OUTLINE: u32 = 0x060606FFu32
+/// Raised deepslate panel fill.
+pub const MC_PANEL: u32 = 0x222222FFu32
+/// Raised panel top-left highlight bevel.
+pub const MC_PANEL_HI: u32 = 0x3E3E3EFFu32
+/// Raised panel bottom-right shadow bevel.
+pub const MC_PANEL_LO: u32 = 0x121212FFu32
+/// Recessed well fill (carved into a raised panel).
+pub const MC_WELL: u32 = 0x141414FFu32
+/// Recessed well top-left shadow bevel.
+pub const MC_WELL_LO: u32 = 0x090909FFu32
+/// Recessed well bottom-right rim bevel.
+pub const MC_WELL_HI: u32 = 0x383838FFu32
+/// Flat row hover fill inside a recessed well.
+pub const MC_ROW_HOV: u32 = 0x242424FFu32
+/// Selected flat row fill inside a recessed well.
+pub const MC_ROW_SEL: u32 = 0x2C2C2CFFu32
+/// Secondary stone button face.
+pub const MC_BTN: u32 = 0x343434FFu32
+/// Secondary stone button hover face.
+pub const MC_BTN_HOV: u32 = 0x444444FFu32
+/// Secondary stone button top-left bevel.
+pub const MC_BTN_HI: u32 = 0x5C5C5CFFu32
+/// Secondary stone button bottom-right bevel.
+pub const MC_BTN_LO: u32 = 0x1A1A1AFFu32
+/// Unified EditBox recessed input fill.
+pub const MC_INPUT: u32 = 0x101010FFu32
+/// Unified EditBox border at rest.
+pub const MC_INPUT_BDR: u32 = 0x4A4A4AFFu32
+/// Marrow crimson primary CTA face.
+pub const MC_RED: u32 = 0xB81D34FFu32
+/// Marrow crimson hover face.
+pub const MC_RED_HOV: u32 = 0xCF253EFFu32
+/// Marrow crimson top-left highlight bevel.
+pub const MC_RED_HI: u32 = 0xEA5269FFu32
+/// Marrow crimson bottom-right shadow bevel.
+pub const MC_RED_LO: u32 = 0x610C19FFu32
+/// Warm bone primary ink and classic Minecraft hover border.
+pub const MC_INK: u32 = 0xF2F2EFFFu32
+/// Secondary warm bone ink.
+pub const MC_INK_2: u32 = 0xB5B5B0FFu32
+/// Muted warm bone ink.
+pub const MC_INK_3: u32 = 0x80807CFFu32
+/// Calm semantic status green.
+pub const MC_OK: u32 = 0x6BD586FFu32
+/// Calm semantic status amber.
+pub const MC_WARN: u32 = 0xF2CF76FFu32
+/// Calm semantic status red.
+pub const MC_DANGER: u32 = 0xF17471FFu32
+/// Directional dialog drop shadow.
+pub const MC_SHADOW: u32 = 0x0000008Cu32
+/// Jade/F3 overlay plate background.
+pub const MC_PLATE: u32 = 0x100C14E6u32
+/// Subtle Jade/F3 plate inner rim.
+pub const MC_PLATE_RIM: u32 = 0xF2F2EF2Eu32
 
-/// Echo widget identity for the Synapse HUD strip.
+/// Echo widget identity for the Synapse live activity plate.
 pub fn dock_key() -> echo.Ref {
     echo.Ref { id: "synapse:studio_dock", kind: "synapse:hud", version: 1u32 }
 }
 
-/// Default anchor for the Synapse HUD strip (top-right).
+/// Default top-right anchor for the Synapse live activity plate.
 pub fn dock_default_widget() -> echo.Widget {
     echo.Widget { horizontal: .End, vertical: .Start, scale: 100u32, visible: true }
 }
 
-/// Accent color for an `AgentStatus`.
+/// Calm semantic dot color for an `AgentStatus`.
 pub fn status_color(s: AgentStatus) -> u32 {
     match s {
-        .Idle => HUD_MINT,
-        .Listening => HUD_CYAN,
-        .Hearing => HUD_GOLD,
-        .Working => HUD_GOLD,
-        .Building => HUD_CYAN,
-        .Failed => HUD_CORAL,
+        .Idle => MC_OK,
+        .Listening => MC_RED_HI,
+        .Hearing => MC_WARN,
+        .Working => MC_RED_HI,
+        .Building => MC_WARN,
+        .Failed => MC_DANGER,
     }
 }
 
-/// Short uppercase badge text for an `AgentStatus`.
+/// Sentence-case status label for an `AgentStatus`.
 pub fn status_label(s: AgentStatus, elapsed_s: u32) -> str {
     match s {
-        .Idle => "READY",
-        .Listening => "LISTENING",
-        .Hearing => if elapsed_s > 0u32 { "HEARING ${elapsed_s}s" } else { "HEARING" },
-        .Working => if elapsed_s > 0u32 { "WORKING ${elapsed_s}s" } else { "WORKING" },
-        .Building => "RELOADING",
-        .Failed => "ERROR",
+        .Idle => "Ready",
+        .Listening => "Listening",
+        .Hearing => if elapsed_s > 0u32 { "Transcribing · ${elapsed_s}s" } else { "Transcribing" },
+        .Working => if elapsed_s > 0u32 { "Working · ${elapsed_s}s" } else { "Working" },
+        .Building => "Reloading",
+        .Failed => "Error",
     }
 }
 
-/// Draws a solid RGBA8 rectangle.
+/// Draws a solid RGBA8 rectangle on the integer pixel grid.
 pub fn ui_fill(x: f32, y: f32, w: f32, h: f32, color: u32) needs { marrow.Ui } {
     if w <= 0.0f32 || h <= 0.0f32 { return }
     marrow.Ui.surface(marrow.rect(x, y, w, h), marrow.SurfaceStyle {
@@ -73,13 +119,25 @@ pub fn ui_fill(x: f32, y: f32, w: f32, h: f32, color: u32) needs { marrow.Ui } {
     })
 }
 
-/// Draws a beveled 1px frame.
-pub fn ui_frame(x: f32, y: f32, w: f32, h: f32, face: u32, hi: u32, lo: u32) needs { marrow.Ui } {
+/// Draws a 1px top-left light-source beveled frame.
+pub fn ui_bevel(x: f32, y: f32, w: f32, h: f32, face: u32, hi: u32, lo: u32) needs { marrow.Ui } {
     ui_fill(x, y, w, h, face)
     ui_fill(x, y, w, 1.0f32, hi)
     ui_fill(x, y, 1.0f32, h, hi)
     ui_fill(x, y + h - 1.0f32, w, 1.0f32, lo)
     ui_fill(x + w - 1.0f32, y, 1.0f32, h, lo)
+}
+
+/// Draws a Design Bible raised deepslate panel (`#060606` outer outline + top-left bevel).
+pub fn ui_panel(x: f32, y: f32, w: f32, h: f32) needs { marrow.Ui } {
+    ui_fill(x + 3.0f32, y + 3.0f32, w, h, MC_SHADOW)
+    ui_fill(x, y, w, h, MC_OUTLINE)
+    ui_bevel(x + 1.0f32, y + 1.0f32, w - 2.0f32, h - 2.0f32, MC_PANEL, MC_PANEL_HI, MC_PANEL_LO)
+}
+
+/// Draws a Design Bible recessed well carved into a raised panel (border-bevel only, no trench).
+pub fn ui_well(x: f32, y: f32, w: f32, h: f32) needs { marrow.Ui } {
+    ui_bevel(x, y, w, h, MC_WELL, MC_WELL_LO, MC_WELL_HI)
 }
 
 /// Draws a shadowed single-line glyph run.
@@ -95,21 +153,15 @@ pub fn ui_text_clipped(id: str, text: str, x: f32, y: f32, w: f32, color: u32) n
     marrow.Ui.pop_clip()
 }
 
-/// Draws a miniature beveled keycap badge and returns its width in pixels.
-pub fn ui_keycap(id: str, key: str, x: f32, y: f32) -> f32 needs { marrow.Ui } {
-    let tw: f32 = marrow.Ui.measure_text(key, 0u8, 1.0f32, 0u8)
-    let w: f32 = std.f32.ceil(tw) + 7.0f32
-    ui_fill(x, y, w, 12.0f32, HUD_EDGE)
-    ui_frame(x + 1.0f32, y + 1.0f32, w - 2.0f32, 10.0f32, 0x1D2834FFu32, HUD_BEVEL_HI, HUD_BEVEL_LO)
-    ui_text(id, key, x + 3.5f32, y + 2.0f32, HUD_INK)
-    w
-}
-
-/// Renders the refined, low-profile Echo HUD telemetry strip during active gameplay.
+/// Renders a quiet Jade/F3 overlay plate ONLY while Synapse is live (listening, working,
+/// reloading, errored, or building). Stays invisible during idle gameplay so Minecraft leads.
 pub fn StudioUi.draw_hud_dock(mut ui: StudioUi, threads: ThreadDeck, stages: StageDeck) needs { marrow.Ui } {
     if !ui.hud_visible { return }
+    let has_build: bool = ui.build_total > 0u64 && ui.build_placed < ui.build_total
+    if ui.status == .Idle && !has_build { return }
+
     ui.frame += 1u64
-    let pct: u32 = if ui.build_total > 0u64 && ui.build_placed < ui.build_total {
+    let pct: u32 = if has_build {
         std.num.min(100u64, (ui.build_placed * 100u64) / ui.build_total).to_u32()
     } else {
         0u32
@@ -137,46 +189,34 @@ pub fn StudioUi.draw_hud_dock(mut ui: StudioUi, threads: ThreadDeck, stages: Sta
 
     let (sw, sh): (f32, f32) = marrow.Ui.viewport()
     let safe: echo.Insets = echo.Insets { left: 8.0f32, top: 8.0f32, right: 8.0f32, bottom: 48.0f32 }
-    let has_bar: bool = cur.build_pct > 0u32 && cur.build_pct < 100u32
-    let h: f32 = if has_bar { 56.0f32 } else { 44.0f32 }
-    let panel: echo.Panel = echo.Panel { width: 172.0f32, height: h, min_width: 136.0f32, min_height: h }
+    let label: str = if has_build {
+        "${ui.build_name} · ${cur.build_pct}%"
+    } else {
+        "${status_label(cur.status, cur.elapsed_s)} · ${threads.active_title()}"
+    }
+    let tw: f32 = marrow.Ui.measure_text(label, 0u8, 1.0f32, 0u8)
+    let w: f32 = std.num.min(220.0f32, std.num.max(120.0f32, std.f32.ceil(tw) + 24.0f32))
+    let h: f32 = if has_build { 26.0f32 } else { 18.0f32 }
+    let panel: echo.Panel = echo.Panel { width: w, height: h, min_width: 112.0f32, min_height: h }
     let widget: echo.Widget = match ui.hud_profile {
         .Some(prof) => prof.get(dock_key(), dock_default_widget()),
         .None => dock_default_widget(),
     }
     let .Some(r) = widget.place(sw, sh, panel, safe) else { return }
 
-    let accent: u32 = status_color(cur.status)
-    ui_fill(r.x - 1.0f32, r.y - 1.0f32, r.w + 2.0f32, r.h + 2.0f32, HUD_EDGE)
-    ui_fill(r.x, r.y, r.w, r.h, HUD_BG)
-    ui_fill(r.x, r.y, 2.0f32, r.h, accent)
-    ui_fill(r.x + 2.0f32, r.y, r.w - 2.0f32, 1.0f32, HUD_BORDER)
+    // Jade/F3 plate: #060606 outline, dark translucent plate, subtle 1px bone rim.
+    ui_fill(r.x, r.y, r.w, r.h, MC_OUTLINE)
+    ui_bevel(r.x + 1.0f32, r.y + 1.0f32, r.w - 2.0f32, r.h - 2.0f32, MC_PLATE, MC_PLATE_RIM, MC_PLATE_RIM)
 
-    let lx: f32 = r.x + 8.0f32
-    let lw: f32 = r.w - 14.0f32
-    ui_fill(lx, r.y + 7.0f32, 4.0f32, 4.0f32, accent)
-    ui_text("hud.title", "SYNAPSES", lx + 8.0f32, r.y + 5.0f32, HUD_INK)
-    let badge: str = status_label(cur.status, cur.elapsed_s)
-    let bw_txt: f32 = marrow.Ui.measure_text(badge, 0u8, 1.0f32, 0u8)
-    ui_text("hud.state", badge, r.x + r.w - bw_txt - 6.0f32, r.y + 5.0f32, accent)
+    let dot_col: u32 = if has_build { MC_RED_HI } else { status_color(cur.status) }
+    ui_fill(r.x + 7.0f32, r.y + 7.0f32, 4.0f32, 4.0f32, dot_col)
+    ui_text_clipped("hud.line", label, r.x + 15.0f32, r.y + 5.0f32, r.w - 21.0f32, MC_INK)
 
-    let stage_txt: str = match stages.active() {
-        .Some(st) => st.name,
-        .None => "Overworld",
-    }
-    ui_text_clipped("hud.ctx", "#${cur.thread_id} ${threads.active_title()}  |  ${stage_txt}", lx, r.y + 17.0f32, lw, HUD_MUTED)
-
-    if has_bar {
-        let by: f32 = r.y + 30.0f32
-        ui_fill(lx, by, lw, 5.0f32, HUD_WELL)
-        ui_fill(lx, by, std.f32.floor(lw * cur.build_pct.to_f32() / 100.0f32), 5.0f32, HUD_CYAN)
-        ui_text_clipped("hud.build", "${ui.build_name}  ${cur.build_pct}%", lx, r.y + 39.0f32, lw, HUD_CYAN)
-    } else {
-        let ky: f32 = r.y + 28.0f32
-        let w1: f32 = ui_keycap("hud.kj", "J", lx, ky)
-        ui_text("hud.lj", "Workbench", lx + w1 + 4.0f32, ky + 2.0f32, HUD_DIM)
-        let rx: f32 = lx + w1 + 58.0f32
-        let w2: f32 = ui_keycap("hud.kr", "R", rx, ky)
-        ui_text("hud.lr", "Talk", rx + w2 + 4.0f32, ky + 2.0f32, HUD_DIM)
+    if has_build {
+        let bx: f32 = r.x + 7.0f32
+        let by: f32 = r.y + 17.0f32
+        let bw: f32 = r.w - 14.0f32
+        ui_fill(bx, by, bw, 4.0f32, MC_WELL)
+        ui_fill(bx, by, std.f32.floor(bw * cur.build_pct.to_f32() / 100.0f32), 4.0f32, MC_RED)
     }
 }

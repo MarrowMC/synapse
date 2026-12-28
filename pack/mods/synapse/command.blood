@@ -39,10 +39,14 @@ pub enum Command {
     Cancel
     /// Send a prompt on the active thread.
     Prompt { text: str }
+    /// Switch to thread `id` and send a prompt in one command (`/synapses #2 ...`).
+    PromptThread { id: u32, text: str }
     /// Create a new conversation thread and switch to it.
     ThreadNew { title: str }
     /// List all threads in chat.
     ThreadList
+    /// Show recent messages from the active thread in chat.
+    ThreadHistory
     /// Switch to an existing thread by id or name.
     ThreadSwitch { query: str }
     /// List all workspace stages.
@@ -126,6 +130,13 @@ pub fn parse_command(raw: str) -> Option<Command> {
         if sub == "status" { return .Some(.Status) }
         if sub == "cancel" || sub == "stop" { return .Some(.Cancel) }
         if sub == "threads" { return .Some(.ThreadList) }
+        if sub == "history" || sub == "log" || sub == "chat" { return .Some(.ThreadHistory) }
+    }
+    if sub.starts_with("#") && sub.len() > 1u64 {
+        if parse_u32_ascii(sub[1u64..]) is .Some(tid) {
+            if tail == "" { return .Some(.ThreadSwitch { query: "${tid}" }) }
+            return .Some(.PromptThread { id: tid, text: tail })
+        }
     }
     if sub == "new" { return .Some(.ThreadNew { title: tail }) }
     if sub == "thread" {
