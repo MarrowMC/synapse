@@ -1,18 +1,20 @@
 # Synapse
 
-Talk to your coding agent from inside Minecraft. Type `/ai make the fog warmer`, or hold `R` and say it. The agent edits your [Marrow](https://github.com/MarrowMC/marrow) mod, the mod reloads, and the answer appears in chat. You never leave the world.
+Talk to your coding agent from inside Minecraft, manage multiple conversation threads, spin up isolated sky-grid workspace cubes for scenes and sets, and build large structures with a dedicated mega-builder module.
+
+Press `J` or type `/synapses` to open **Synapse Studio** (built on [Echo](https://github.com/MarrowMC/echo)), type `/synapses make the fog warmer`, or hold `R` and say it. Your agent edits your [Marrow](https://github.com/MarrowMC/marrow) mod, builds sets or structures in-world, reloads live, and answers in both chat and the Studio thread feed.
 
 It is two small parts:
 
-- **The mod** (119 KiB) passes on what you type or say. With the key up, a tick is one key check and no allocation.
-- **`synapsed`** (780 KiB) runs beside the game, starts your agent and sends its answer back. Nothing slow happens inside the game.
+- **The mod** (`pack/mods/synapse` + bundled `pack/mods/echo`): `/synapses` command, Echo Studio UI and live HUD dock, push-to-talk voice, sky-grid workspace stages, and the chunked mega-structure builder. When idle with keys up, client ticks stay zero-allocation.
+- **`synapsed`** (`companion/`): runs beside the game, manages per-thread agent conversations, transcribes voice locally, runs `marrow dev`, syncs state to the Studio UI, and serves MCP tools and MCP Events (`player.prompt`).
 
 ## Set up
 
-You need Minecraft `26.4.1` with Marrow `0.3.8` or newer, and Blood `0.0.22`.
+You need Minecraft `26.4.1` with Marrow `0.3.8` or newer, and Blood `0.0.25`.
 
 ```sh
-marrow fuse . -o synapse.clot --compile
+marrow fuse pack/mods -o synapse.clot --compile
 cd companion && blood build --release -o synapsed
 ```
 
@@ -28,14 +30,29 @@ synapsed --agent claude --game-dir <game folder> --mod-dir <your mod> --dev
 
 ## In the game
 
-| | |
-| --- | --- |
-| `/ai <prompt>` | Ask the agent. `/syn` and `/synapse` work too |
-| Hold `R` | Say it instead, up to a minute |
-| `/ai status` | What is it doing? |
-| `/ai cancel` | Stop it |
+The primary command is `/synapses`. `/synapse` and `/syn` remain as aliases; `/ai` has been removed.
 
-These commands stay on your computer and are never sent to a server. One prompt runs at a time, and the next one continues the same conversation.
+| Command or key | What it does |
+| --- | --- |
+| `J` or `/synapses` | Open Synapse Studio (Chat, Stages, and Builder tabs plus Thread rail) |
+| `/synapses <prompt>` | Ask the agent on the active thread |
+| Hold `R` | Push-to-talk voice prompt, up to a minute |
+| `/synapses new [title]` | Start a new conversation thread and switch to it |
+| `/synapses thread [id\|name]` | List threads or switch to one |
+| `/synapses stage new [preset] [name]` | Carve an isolated 48x32x48 sky-grid cube (`lab`, `grass`, `studio`, `night`, `arena`, `void`) and teleport there |
+| `/synapses stage tp\|reset\|clear [id]` | Teleport to, reset, or clear a workspace cube |
+| `/synapses stage env <day\|night\|sunset\|clear\|rain>` | Set scene lighting and weather |
+| `/synapses build <preset\|undo\|list>` | Build a mega-structure (`citadel`, `pavilion`, `watchtower`, `bridge`, `dome`, `hall`, `lab`, `film_set`) or undo the last build |
+| `/synapses build spec <ops>` | Build a custom structure from declarative primitives (`box`, `hollow`, `walls`, `cyl`, `dome`, `arch`, `roof`, `grid`, `pillars`, `stairs`, `prop`) |
+| `/synapses hud` | Toggle the Echo HUD dock |
+| `/synapses status` / `/synapses cancel` | Check status or cancel the running request |
+
+## Echo Studio UI and HUD
+
+Synapse uses Echo's `Panel`, `Insets`, `Widget`, `HudProfile`, `Signal`, and `Blueprint` APIs:
+
+- **Live HUD Dock:** shows agent state (`READY`, `WORKING`, `LISTENING`, `RELOADING`), active thread, active stage, live mega-builder progress bar, and `[J] Studio / [R] Talk` hints.
+- **Synapse Studio (`J` or `/synapses`):** left thread rail with `+ New Thread`, Chat tab with scrollable transcript and composer, Stages tab for one-click workspace cube creation and teleporting, and Builder tab with compiled Echo Blueprint material inspection, 90-degree rotation, one-click building, and Undo.
 
 ## Any agent
 
@@ -47,9 +64,9 @@ These commands stay on your computer and are never sent to a server. One prompt 
 | `--agent opencode` | OpenCode |
 | `-- <program> [args...]` | Any program that reads a prompt on stdin and prints an answer |
 
-`synapsed` starts the agent in `--mod-dir` with your own login and settings. Claude and Codex may edit files there.
+Each thread tracks its own conversation state: creating a new thread starts a fresh agent conversation instead of continuing the previous one.
 
-### Or the agent you already have open
+### Or the agent you already have open (MCP)
 
 Add Synapse to any agent that knows MCP, in place of step 3:
 
@@ -65,28 +82,25 @@ Add Synapse to any agent that knows MCP, in place of step 3:
 }
 ```
 
-The second server is Marrow's own and optional: with it the agent can also see and drive the game. Then:
+Synapse's MCP server exposes:
 
-| | |
-| --- | --- |
-| Claude Code 2.1.345+ | Start it with `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1` set, say "subscribe to player.prompt" and approve it |
-| OpenCode 2 | Say "make an automation in this session that runs on the player.prompt event of synapse, does what the text asks and answers with its reply tool" |
-| Others, such as Codex | Say "listen to the game" |
-
-The first two use [MCP Events](https://modelcontextprotocol.io/extensions/events/overview): the agent sleeps until you say something, and waiting costs nothing. It is a beta standard, and Claude Code pauses after 20 answers until you type something in its own window. Agents without events keep asking instead, which costs a small model turn every quiet minute.
-
-Let one agent listen at a time. `/ai cancel` drops the request, but only the agent itself can stop its work.
+- **Player input:** `player.prompt` event (with `thread_id`, `thread_title`, and `stage`), `wait_for_player`, and `reply`
+- **Threads:** `thread_create`, `thread_list`, `thread_switch`
+- **Workspace stages and sets:** `stage_create`, `stage_list`, `stage_teleport`, `stage_reset`, `stage_clear`, `stage_set_env`
+- **Dedicated mega-builder:** `build_structure` (presets or custom declarative `ops` array), `build_undo`, `build_list_presets`
 
 ## Voice
 
 Speech is turned into text on your own computer by [Hex](https://github.com/anomalyco/hex). Put `hex` on your PATH and run `hex model install` once. The recording is a temporary file that is deleted as soon as it has been read.
 
-`--stt <program>` uses something else: any program that takes a WAV file (48 kHz, mono, 16-bit) and prints what was said.
+`--stt <program>` uses any program that takes a WAV file (48 kHz, mono, 16-bit) and prints what was said.
 
 ## Test
 
 ```sh
-marrow test . && marrow check . --strict-wiring
+marrow test pack/mods/synapse --sdk <marrow>
+marrow fuse pack/mods -o synapse.clot --compile --sdk <marrow>
+marrow pack pack -o dist --sdk <marrow>
 cd companion && blood test && blood check && blood lint
 ```
 

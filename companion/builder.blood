@@ -1,0 +1,139 @@
+/// Dedicated Builder compiler for `synapsed`: turns MCP build requests into in-game `/synapses_exec` ops.
+namespace synapsed
+
+/// Returns whether `name` is one of the 8 built-in mega-structure presets.
+pub fn is_builder_preset(name: str) -> bool {
+    name == "citadel" || name == "pavilion" || name == "watchtower" || name == "bridge"
+        || name == "dome" || name == "hall" || name == "lab" || name == "film_set"
+}
+
+/// Human-readable catalog of built-in mega-structure presets for MCP `build_list_presets`.
+pub fn builder_presets_summary() -> str {
+    "Built-in mega-structure presets (buildable in any stage or in front of the player):\n- citadel (25x22x25): Curtain walls, 4 corner towers, arched gate & central keep\n- pavilion (23x12x23): Modern quartz & glass pavilion with reflecting pool & canopy\n- watchtower (13x34x13): 34-block buttressed stone watchtower with beacon crown\n- bridge (35x12x11): Triple-arch stone viaduct bridge with streetlamps\n- dome (23x15x23): Geodesic glass & copper observatory dome\n- hall (29x16x19): Cathedral-scale vaulted testing hall with colonnade\n- lab (23x12x23): Deepslate & iron mod testing lab with observation bays\n- film_set (29x16x23): Cinema street set with twin facades & overhead lighting gantry\n\nCustom declarative ops are also supported via `ops` (box, hollow, walls, cyl, dome, arch, roof, grid, pillars, stairs, prop)."
+}
+
+priv fn safe_block_token(raw: str) -> Result<str, str> {
+    let s: str = raw.trim()
+    if s == "" || s.len() > 80u64 { return .Err("invalid block or entity id") }
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == ':' || b == '-' || b == '[' || b == ']' || b == '=' || b == ','
+        if !ok { return .Err("unsafe character in block id '${s}'") }
+    }
+    .Ok(s)
+}
+
+priv fn compile_one_op(c: std.json.Cursor) -> Result<str, str> {
+    let kind: str = try { c.field("kind")?.as_str()? } catch { std.json.Bad { .. } => return .Err("each build op needs a string 'kind'") }
+    try {
+        if kind == "box" || kind == "hollow" || kind == "walls" {
+            let x0: i64 = c.field("x0")?.as_i64()?
+            let y0: i64 = c.field("y0")?.as_i64()?
+            let z0: i64 = c.field("z0")?.as_i64()?
+            let x1: i64 = c.field("x1")?.as_i64()?
+            let y1: i64 = c.field("y1")?.as_i64()?
+            let z1: i64 = c.field("z1")?.as_i64()?
+            let blk: str = safe_block_token(c.field("block")?.as_str()?)?
+            return .Ok("${kind} ${x0} ${y0} ${z0} ${x1} ${y1} ${z1} ${blk}")
+        }
+        if kind == "cyl" || kind == "cylinder" {
+            let cx: i64 = c.field("cx")?.as_i64()?
+            let y0: i64 = c.field("y0")?.as_i64()?
+            let cz: i64 = c.field("cz")?.as_i64()?
+            let r: i64 = c.field("radius")?.as_i64()?
+            let h: i64 = c.field("height")?.as_i64()?
+            let hollow: i64 = if c.bool_or("hollow", true)? { 1i64 } else { 0i64 }
+            let blk: str = safe_block_token(c.field("block")?.as_str()?)?
+            return .Ok("cyl ${cx} ${y0} ${cz} ${r} ${h} ${hollow} ${blk}")
+        }
+        if kind == "dome" {
+            let cx: i64 = c.field("cx")?.as_i64()?
+            let y0: i64 = c.field("y0")?.as_i64()?
+            let cz: i64 = c.field("cz")?.as_i64()?
+            let r: i64 = c.field("radius")?.as_i64()?
+            let hollow: i64 = if c.bool_or("hollow", true)? { 1i64 } else { 0i64 }
+            let blk: str = safe_block_token(c.field("block")?.as_str()?)?
+            return .Ok("dome ${cx} ${y0} ${cz} ${r} ${hollow} ${blk}")
+        }
+        if kind == "arch" {
+            let cx: i64 = c.field("cx")?.as_i64()?
+            let y0: i64 = c.field("y0")?.as_i64()?
+            let cz: i64 = c.field("cz")?.as_i64()?
+            let r: i64 = c.field("radius")?.as_i64()?
+            let depth: i64 = c.i64_or("depth", 1i64)?
+            let ax: i64 = if c.bool_or("axis_x", true)? { 1i64 } else { 0i64 }
+            let blk: str = safe_block_token(c.field("block")?.as_str()?)?
+            return .Ok("arch ${cx} ${y0} ${cz} ${r} ${depth} ${ax} ${blk}")
+        }
+        if kind == "roof" {
+            let x0: i64 = c.field("x0")?.as_i64()?
+            let y0: i64 = c.field("y0")?.as_i64()?
+            let z0: i64 = c.field("z0")?.as_i64()?
+            let x1: i64 = c.field("x1")?.as_i64()?
+            let z1: i64 = c.field("z1")?.as_i64()?
+            let h: i64 = c.field("height")?.as_i64()?
+            let ax: i64 = if c.bool_or("axis_x", true)? { 1i64 } else { 0i64 }
+            let blk: str = safe_block_token(c.field("block")?.as_str()?)?
+            return .Ok("roof ${x0} ${y0} ${z0} ${x1} ${z1} ${h} ${ax} ${blk}")
+        }
+        if kind == "grid" {
+            let x0: i64 = c.field("x0")?.as_i64()?
+            let y: i64 = c.field("y")?.as_i64()?
+            let z0: i64 = c.field("z0")?.as_i64()?
+            let x1: i64 = c.field("x1")?.as_i64()?
+            let z1: i64 = c.field("z1")?.as_i64()?
+            let step: i64 = c.i64_or("step", 4i64)?
+            let blk: str = safe_block_token(c.field("block")?.as_str()?)?
+            return .Ok("grid ${x0} ${y} ${z0} ${x1} ${z1} ${step} ${blk}")
+        }
+        if kind == "pillars" {
+            let x0: i64 = c.field("x0")?.as_i64()?
+            let y0: i64 = c.field("y0")?.as_i64()?
+            let z0: i64 = c.field("z0")?.as_i64()?
+            let x1: i64 = c.field("x1")?.as_i64()?
+            let y1: i64 = c.field("y1")?.as_i64()?
+            let z1: i64 = c.field("z1")?.as_i64()?
+            let step: i64 = c.i64_or("step", 6i64)?
+            let blk: str = safe_block_token(c.field("block")?.as_str()?)?
+            return .Ok("pillars ${x0} ${y0} ${z0} ${x1} ${y1} ${z1} ${step} ${blk}")
+        }
+        if kind == "stairs" {
+            let x: i64 = c.field("x")?.as_i64()?
+            let y: i64 = c.field("y")?.as_i64()?
+            let z: i64 = c.field("z")?.as_i64()?
+            let steps: i64 = c.field("steps")?.as_i64()?
+            let dx: i64 = c.i64_or("dx", 1i64)?
+            let dz: i64 = c.i64_or("dz", 0i64)?
+            let width: i64 = c.i64_or("width", 3i64)?
+            let blk: str = safe_block_token(c.field("block")?.as_str()?)?
+            return .Ok("stairs ${x} ${y} ${z} ${steps} ${dx} ${dz} ${width} ${blk}")
+        }
+        if kind == "prop" {
+            let x: i64 = c.field("x")?.as_i64()?
+            let y: i64 = c.field("y")?.as_i64()?
+            let z: i64 = c.field("z")?.as_i64()?
+            let ent: str = safe_block_token(c.field("entity")?.as_str()?)?
+            return .Ok("prop ${x} ${y} ${z} ${ent}")
+        }
+        .Err("unknown build op kind '${kind}'")
+    } catch {
+        std.json.Bad { .. } => .Err("missing or invalid field in '${kind}' build op"),
+    }
+}
+
+/// Compiles a JSON array of build ops into a semicolon-separated declarative build spec string.
+pub fn compile_ops_json(mut arr: std.json.Cursor) -> Result<str, str> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let count: u64 = 0u64
+    try {
+        while arr.next_elem()? is .Some(elem) {
+            let line: str = compile_one_op(elem)?
+            if b.len() > 0u64 { b.push_str("; ") }
+            b.push_str(line)
+            count += 1u64
+            if count > 48u64 { return .Err("too many build ops in one call (max 48)") }
+        }
+    } catch { std.json.Bad { .. } => return .Err("ops must be a JSON array of build primitives") }
+    if count == 0u64 { return .Err("ops array is empty") }
+    .Ok(b.into_str_lossy())
+}

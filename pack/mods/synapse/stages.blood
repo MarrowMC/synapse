@@ -1,0 +1,283 @@
+/// Isolated workspace stages (sky-grid test cubes and scene sets) for players and agents.
+namespace synapse
+
+/// Width and depth of each buildable workspace stage interior.
+pub const STAGE_SIZE: i32 = 48i32
+/// Buildable vertical clearance inside a workspace stage.
+pub const STAGE_HEIGHT: i32 = 32i32
+/// Base X coordinate for stage #1.
+pub const STAGE_BASE_X: i32 = 1000i32
+/// Base Y floor coordinate for all workspace stages (clear above terrain).
+pub const STAGE_BASE_Y: i32 = 128i32
+/// Base Z coordinate for workspace stages.
+pub const STAGE_BASE_Z: i32 = 0i32
+/// Spacing along +X between adjacent stages so scenes never collide.
+pub const STAGE_STRIDE_X: i32 = 128i32
+/// Maximum stages tracked in memory.
+pub const MAX_STAGES: u64 = 16u64
+
+/// Visual and structural preset for a workspace cube / set.
+@derive(Copy, Eq)
+pub enum StagePreset {
+    /// Clean deepslate-and-concrete grid cube with recessed lighting and calibration pillars.
+    Lab,
+    /// Natural grass terrain pad with stone curb and corner lanterns.
+    Grass,
+    /// Cinema soundstage with tall L-shaped cyclorama backdrop and overhead lighting truss.
+    Studio,
+    /// Enclosed black concrete darkroom cube for lighting, shader, and particle testing.
+    Night,
+    /// Combat & entity test arena with concentric floor rings and perimeter viewing wall.
+    Arena,
+    /// Minimal floating quartz-and-glass sky platform.
+    Void,
+}
+
+/// Parses a stage preset name.
+pub fn StagePreset.from_name(name: str) -> StagePreset {
+    let n: str = ascii_lower(name.trim())
+    if n == "grass" || n == "meadow" || n == "outdoor" { return .Grass }
+    if n == "studio" || n == "set" || n == "stage" || n == "film" { return .Studio }
+    if n == "night" || n == "dark" || n == "noir" || n == "darkroom" { return .Night }
+    if n == "arena" || n == "combat" { return .Arena }
+    if n == "void" || n == "sky" || n == "flat" { return .Void }
+    .Lab
+}
+
+/// Canonical short identifier for a stage preset.
+pub fn StagePreset.key(p: StagePreset) -> str {
+    match p {
+        .Lab => "lab",
+        .Grass => "grass",
+        .Studio => "studio",
+        .Night => "night",
+        .Arena => "arena",
+        .Void => "void",
+    }
+}
+
+/// Human-friendly display label for a stage preset.
+pub fn StagePreset.label(p: StagePreset) -> str {
+    match p {
+        .Lab => "Lab Cube",
+        .Grass => "Grass Stage",
+        .Studio => "Film Studio",
+        .Night => "Night Cube",
+        .Arena => "Test Arena",
+        .Void => "Sky Platform",
+    }
+}
+
+/// One workspace stage allocated on the sky grid.
+pub struct Stage {
+    /// Monotonic stage ID (1, 2, ...).
+    pub id: u32
+    /// Display name.
+    pub name: str
+    /// Theme/preset used to construct and reset this stage.
+    pub preset: StagePreset
+    /// Dimension ID (0 = Overworld).
+    pub dim: i32
+    /// Minimum X coordinate of the buildable volume.
+    pub ox: i32
+    /// Floor surface Y + 1 (first air block of the buildable volume).
+    pub oy: i32
+    /// Minimum Z coordinate of the buildable volume.
+    pub oz: i32
+}
+
+/// Computes the deterministic sky-grid coordinates for `slot` (1-based).
+@budget(max_heap_allocs: 0)
+pub fn stage_origin(slot: u32) -> (i32, i32, i32) {
+    let idx: i32 = if slot > 0u32 { (slot - 1u32).to_i32() } else { 0i32 }
+    (STAGE_BASE_X + idx * STAGE_STRIDE_X, STAGE_BASE_Y, STAGE_BASE_Z)
+}
+
+/// Recommended player spawn point and look direction inside `st`.
+pub fn Stage.spawn_pose(st: Stage) -> (marrow.Vec3d, f32, f32) {
+    let px: f64 = st.ox.to_f64() + (STAGE_SIZE / 2i32).to_f64() + 0.5
+    let py: f64 = st.oy.to_f64() + 1.0
+    let pz: f64 = st.oz.to_f64() + (STAGE_SIZE - 5i32).to_f64() + 0.5
+    (marrow.Vec3d { x: px, y: py, z: pz }, 180.0f32, -8.0f32)
+}
+
+/// Center anchor coordinate inside `st` for placing a building of size `(w, d)`.
+@budget(max_heap_allocs: 0)
+pub fn Stage.build_anchor(st: Stage, w: i32, d: i32) -> (i32, i32, i32) {
+    let bx: i32 = st.ox + (STAGE_SIZE - w) / 2i32
+    let bz: i32 = st.oz + (STAGE_SIZE - d) / 2i32
+    (bx, st.oy, bz)
+}
+
+/// Registry of active workspace stages.
+pub struct StageDeck {
+    /// All created stages.
+    pub items: Vec<Stage>
+    /// Currently selected stage ID (`0` if none created yet).
+    pub active_id: u32
+    /// Next stage ID to allocate.
+    pub next_id: u32
+}
+
+/// Starts with no stages created yet.
+pub fn StageDeck.new() -> StageDeck {
+    StageDeck { items: Vec.new<Stage>(), active_id: 0u32, next_id: 1u32 }
+}
+
+/// Creates a new stage on the sky grid and selects it.
+pub fn StageDeck.create(mut deck: StageDeck, preset: StagePreset, raw_name: str) -> Stage {
+    if deck.items.len() >= MAX_STAGES {
+        let kept: Vec<Stage> = Vec.with_capacity<Stage>(MAX_STAGES)
+        for i in 1u64..deck.items.len() {
+            let s: Stage = deck.items[i]
+            kept.push(Stage { id: s.id, name: s.name.clone(), preset: s.preset, dim: s.dim, ox: s.ox, oy: s.oy, oz: s.oz })
+        }
+        deck.items = move kept
+    }
+    let id: u32 = deck.next_id
+    deck.next_id += 1u32
+    let (ox, oy, oz): (i32, i32, i32) = stage_origin(id)
+    let clean: str = raw_name.trim()
+    let name: str = if clean == "" { "${preset.label()} #${id}" } else { clean }
+    let st: Stage = Stage { id, name, preset, dim: 0i32, ox, oy, oz }
+    deck.items.push(Stage { id: st.id, name: st.name.clone(), preset: st.preset, dim: st.dim, ox: st.ox, oy: st.oy, oz: st.oz })
+    deck.active_id = id
+    st
+}
+
+/// Finds a stage index by ID.
+pub fn StageDeck.index_of(deck: StageDeck, id: u32) -> Option<u64> {
+    for i in 0u64..deck.items.len() {
+        if deck.items[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Finds a stage by numeric ID or name prefix/match.
+pub fn StageDeck.find_query(deck: StageDeck, query: str) -> Option<u64> {
+    let q: str = query.trim()
+    if q == "" { return deck.index_of(deck.active_id) }
+    if parse_u32_ascii(q) is .Some(id) {
+        if deck.index_of(id) is .Some(idx) { return .Some(idx) }
+    }
+    let ql: str = ascii_lower(q)
+    for i in 0u64..deck.items.len() {
+        if ascii_lower(deck.items[i].name) == ql { return .Some(i) }
+    }
+    for i in 0u64..deck.items.len() {
+        if ascii_lower(deck.items[i].name).starts_with(ql) || deck.items[i].preset.key() == ql {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns a copy of the active stage if one exists.
+pub fn StageDeck.active(deck: StageDeck) -> Option<Stage> {
+    let .Some(idx) = deck.index_of(deck.active_id) else { return .None }
+    let s: Stage = deck.items[idx]
+    .Some(Stage { id: s.id, name: s.name.clone(), preset: s.preset, dim: s.dim, ox: s.ox, oy: s.oy, oz: s.oz })
+}
+
+/// Applies a compact stage list sync string: `"1:Lab Cube:lab;2:Film Studio:studio"`.
+pub fn StageDeck.sync_list(mut deck: StageDeck, encoded: str) {
+    let raw: str = encoded.trim()
+    if raw == "" { return }
+    let parts: Vec<str> = raw.split(";")
+    for i in 0u64..parts.len() {
+        let entry: str = parts[i].trim()
+        if entry == "" { continue }
+        let fields: Vec<str> = entry.split(":")
+        if fields.len() < 3u64 { continue }
+        let .Some(id) = parse_u32_ascii(fields[0u64]) else { continue }
+        let name: str = fields[1u64].trim()
+        let preset: StagePreset = StagePreset.from_name(fields[2u64])
+        if id >= deck.next_id { deck.next_id = id + 1u32 }
+        match deck.index_of(id) {
+            .Some(idx) => {
+                if name != "" { deck.items[idx].name = name }
+                deck.items[idx].preset = preset
+            },
+            .None => {
+                if deck.items.len() < MAX_STAGES {
+                    let (ox, oy, oz): (i32, i32, i32) = stage_origin(id)
+                    deck.items.push(Stage { id, name: if name == "" { "${preset.label()} #${id}" } else { name }, preset, dim: 0i32, ox, oy, oz })
+                    if deck.active_id == 0u32 { deck.active_id = id }
+                }
+            },
+        }
+    }
+}
+
+/// Emits the `BuildOp`s to clear only the interior air volume of `st`.
+pub fn stage_clear_ops(st: Stage) -> Vec<BuildOp> {
+    let ops: Vec<BuildOp> = Vec.new<BuildOp>()
+    let max_x: i32 = STAGE_SIZE - 1i32
+    let max_z: i32 = STAGE_SIZE - 1i32
+    ops.push(.Box { x0: 1i32, y0: 0i32, z0: 1i32, x1: max_x - 1i32, y1: STAGE_HEIGHT - 1i32, z1: max_z - 1i32, block: "minecraft:air" })
+    ops
+}
+
+/// Emits the complete `BuildOp` list to carve and construct workspace stage `st`.
+pub fn stage_construct_ops(st: Stage) -> Vec<BuildOp> {
+    let ops: Vec<BuildOp> = Vec.new<BuildOp>()
+    let s: i32 = STAGE_SIZE - 1i32
+    let h: i32 = STAGE_HEIGHT
+    // Clear the full envelope first so resets are spotless.
+    ops.push(.Box { x0: 0i32, y0: -2i32, z0: 0i32, x1: s, y1: h + 2i32, z1: s, block: "minecraft:air" })
+    // Solid structural sub-deck underneath every stage.
+    ops.push(.Box { x0: 0i32, y0: -2i32, z0: 0i32, x1: s, y1: -2i32, z1: s, block: "minecraft:deepslate_tiles" })
+
+    match st.preset {
+        .Lab => {
+            ops.push(.Box { x0: 0i32, y0: -1i32, z0: 0i32, x1: s, y1: -1i32, z1: s, block: "minecraft:polished_deepslate" })
+            ops.push(.Box { x0: 2i32, y0: -1i32, z0: 2i32, x1: s - 2i32, y1: -1i32, z1: s - 2i32, block: "minecraft:light_gray_concrete" })
+            ops.push(.Grid { x0: 2i32, y: -1i32, z0: 2i32, x1: s - 2i32, z1: s - 2i32, step: 8i32, block: "minecraft:white_concrete" })
+            // Recessed perimeter lighting strip.
+            ops.push(.Walls { x0: 1i32, y0: -1i32, z0: 1i32, x1: s - 1i32, y1: -1i32, z1: s - 1i32, block: "minecraft:sea_lantern" })
+            // Low tinted-glass curb and 4 corner calibration beacons.
+            ops.push(.Walls { x0: 0i32, y0: 0i32, z0: 0i32, x1: s, y1: 0i32, z1: s, block: "minecraft:polished_deepslate_slab" })
+            ops.push(.Pillars { x0: 0i32, y0: 0i32, z0: 0i32, x1: s, y1: 6i32, z1: s, step: s, block: "minecraft:iron_block" })
+            ops.push(.Pillars { x0: 0i32, y0: 7i32, z0: 0i32, x1: s, y1: 7i32, z1: s, step: s, block: "minecraft:sea_lantern" })
+        },
+        .Grass => {
+            ops.push(.Box { x0: 0i32, y0: -2i32, z0: 0i32, x1: s, y1: -2i32, z1: s, block: "minecraft:dirt" })
+            ops.push(.Box { x0: 0i32, y0: -1i32, z0: 0i32, x1: s, y1: -1i32, z1: s, block: "minecraft:grass_block" })
+            ops.push(.Walls { x0: 0i32, y0: -1i32, z0: 0i32, x1: s, y1: -1i32, z1: s, block: "minecraft:stone_bricks" })
+            ops.push(.Pillars { x0: 0i32, y0: 0i32, z0: 0i32, x1: s, y1: 3i32, z1: s, step: 12i32, block: "minecraft:oak_fence" })
+            ops.push(.Pillars { x0: 0i32, y0: 4i32, z0: 0i32, x1: s, y1: 4i32, z1: s, step: 12i32, block: "minecraft:lantern" })
+        },
+        .Studio => {
+            ops.push(.Box { x0: 0i32, y0: -1i32, z0: 0i32, x1: s, y1: -1i32, z1: s, block: "minecraft:gray_concrete" })
+            ops.push(.Grid { x0: 4i32, y: -1i32, z0: 4i32, x1: s - 4i32, z1: s - 4i32, step: 8i32, block: "minecraft:cyan_concrete" })
+            // Tall L-shaped smooth quartz cyclorama walls on north and west sides.
+            ops.push(.Box { x0: 0i32, y0: 0i32, z0: 0i32, x1: s, y1: 20i32, z1: 0i32, block: "minecraft:smooth_quartz" })
+            ops.push(.Box { x0: 0i32, y0: 0i32, z0: 0i32, x1: 0i32, y1: 20i32, z1: s, block: "minecraft:smooth_quartz" })
+            // Overhead studio lighting gantry.
+            ops.push(.Grid { x0: 4i32, y: 22i32, z0: 4i32, x1: s - 4i32, z1: s - 4i32, step: 10i32, block: "minecraft:iron_bars" })
+            ops.push(.Pillars { x0: 8i32, y0: 21i32, z0: 8i32, x1: s - 8i32, y1: 21i32, z1: s - 8i32, step: 16i32, block: "minecraft:sea_lantern" })
+        },
+        .Night => {
+            // Enclosed darkroom cube for shader and lighting tests.
+            ops.push(.Hollow { x0: 0i32, y0: -1i32, z0: 0i32, x1: s, y1: 24i32, z1: s, block: "minecraft:black_concrete" })
+            ops.push(.Grid { x0: 4i32, y: -1i32, z0: 4i32, x1: s - 4i32, z1: s - 4i32, step: 8i32, block: "minecraft:obsidian" })
+            ops.push(.Pillars { x0: 2i32, y0: 0i32, z0: 2i32, x1: s - 2i32, y1: 0i32, z1: s - 2i32, step: s - 4i32, block: "minecraft:soul_lantern" })
+        },
+        .Arena => {
+            ops.push(.Box { x0: 0i32, y0: -1i32, z0: 0i32, x1: s, y1: -1i32, z1: s, block: "minecraft:smooth_sandstone" })
+            ops.push(.Walls { x0: 6i32, y0: -1i32, z0: 6i32, x1: s - 6i32, y1: -1i32, z1: s - 6i32, block: "minecraft:chiseled_stone_bricks" })
+            ops.push(.Walls { x0: 14i32, y0: -1i32, z0: 14i32, x1: s - 14i32, y1: -1i32, z1: s - 14i32, block: "minecraft:polished_andesite" })
+            ops.push(.Walls { x0: 0i32, y0: 0i32, z0: 0i32, x1: s, y1: 3i32, z1: s, block: "minecraft:stone_bricks" })
+            ops.push(.Walls { x0: 0i32, y0: 4i32, z0: 0i32, x1: s, y1: 4i32, z1: s, block: "minecraft:stone_brick_slab" })
+            ops.push(.Box { x0: 21i32, y0: 0i32, z0: 21i32, x1: 26i32, y1: 0i32, z1: 26i32, block: "minecraft:chiseled_deepslate" })
+            ops.push(.Pillars { x0: 2i32, y0: 0i32, z0: 2i32, x1: s - 2i32, y1: 4i32, z1: s - 2i32, step: s - 4i32, block: "minecraft:deepslate_bricks" })
+            ops.push(.Pillars { x0: 2i32, y0: 5i32, z0: 2i32, x1: s - 2i32, y1: 5i32, z1: s - 2i32, step: s - 4i32, block: "minecraft:shroomlight" })
+        },
+        .Void => {
+            ops.push(.Box { x0: 0i32, y0: -1i32, z0: 0i32, x1: s, y1: -1i32, z1: s, block: "minecraft:smooth_quartz" })
+            ops.push(.Box { x0: 4i32, y0: -1i32, z0: 4i32, x1: s - 4i32, y1: -1i32, z1: s - 4i32, block: "minecraft:white_stained_glass" })
+            ops.push(.Walls { x0: 0i32, y0: -1i32, z0: 0i32, x1: s, y1: -1i32, z1: s, block: "minecraft:sea_lantern" })
+        },
+    }
+    ops
+}

@@ -1,0 +1,706 @@
+/// Custom Synapse Studio UI and live Echo HUD Dock built with MarrowMC/echo.
+///
+/// Uses Echo's `Panel`, `Insets`, `Widget`, `HudProfile`, `Signal`, and `Blueprint`
+/// primitives rendered in authentic Minecraft deepslate 9-slice pixel bevels.
+namespace synapse
+
+/// Screen ID owned by Synapse Studio when opened via `Ui.open_local_screen`.
+pub const STUDIO_SCREEN_ID: u16 = 0x59A1u16
+
+// Authentic Minecraft deepslate & mint palette (RGBA8).
+priv const C_BACKDROP: u32 = 0x0A1018A4u32
+priv const C_SHADOW: u32 = 0x060A10C0u32
+priv const C_EDGE: u32 = 0x0D131AFFu32
+priv const C_SLATE: u32 = 0x202A34FFu32
+priv const C_HEADER: u32 = 0x16202AFFu32
+priv const C_WELL: u32 = 0x10171FFFu32
+priv const C_ROW_HOV: u32 = 0x233341FFu32
+priv const C_ROW_ACT: u32 = 0x1C3836FFu32
+priv const C_BEVEL_HI: u32 = 0x556B7CFFu32
+priv const C_BEVEL_LO: u32 = 0x131A22FFu32
+priv const C_BTN: u32 = 0x31404EFFu32
+priv const C_BTN_HOV: u32 = 0x475C6EFFu32
+priv const C_PRI: u32 = 0x1E6954FFu32
+priv const C_PRI_HOV: u32 = 0x2D8E72FFu32
+priv const C_DANGER: u32 = 0x7E2A36FFu32
+priv const C_DANGER_HOV: u32 = 0xA43A48FFu32
+priv const C_INK: u32 = 0xEEF4F8FFu32
+priv const C_MUTED: u32 = 0x9BB0BEFFu32
+priv const C_MINT: u32 = 0x72E4C2FFu32
+priv const C_GOLD: u32 = 0xFFD17FFFu32
+priv const C_CYAN: u32 = 0x70D6FFFFu32
+priv const C_CORAL: u32 = 0xFF7B89FFu32
+priv const C_HUD_BG: u32 = 0x101822E6u32
+
+/// Active tab inside Synapse Studio.
+@derive(Copy, Eq)
+pub enum StudioTab {
+    /// Conversation transcript and prompt composer.
+    Chat,
+    /// Workspace cubes and scene sets.
+    Stages,
+    /// Dedicated mega-structure builder and Echo Blueprint inspector.
+    Builder,
+}
+
+/// Companion / agent activity status shown on the Echo HUD and Studio header.
+@derive(Copy, Eq)
+pub enum AgentStatus {
+    /// Ready for a prompt.
+    Idle,
+    /// Recording player speech.
+    Listening,
+    /// Transcribing speech with STT.
+    Hearing,
+    /// Agent is thinking or editing code.
+    Working,
+    /// `marrow dev` is compiling and reloading.
+    Building,
+    /// Last operation returned an error.
+    Failed,
+}
+
+/// Value sampled once per frame by `echo.Signal<HudReading>`.
+@derive(Copy, Eq)
+pub struct HudReading {
+    /// Current agent status.
+    pub status: AgentStatus
+    /// Active thread ID.
+    pub thread_id: u32
+    /// Active stage ID (`0` when none).
+    pub stage_id: u32
+    /// Elapsed seconds for the active job.
+    pub elapsed_s: u32
+    /// Builder progress percentage (`0..=100`, `0` when idle).
+    pub build_pct: u32
+}
+
+/// UI action emitted by one frame of Synapse Studio interaction.
+pub enum UiAction {
+    /// Nothing clicked.
+    None
+    /// Close Synapse Studio.
+    Close
+    /// Toggle HUD dock visibility.
+    ToggleHud
+    /// Send a prompt on the active thread.
+    SendPrompt { text: str }
+    /// Cancel the running agent task.
+    CancelJob
+    /// Create a new thread and switch to it.
+    NewThread { title: str }
+    /// Switch to thread `id`.
+    SwitchThread { id: u32 }
+    /// Create a new stage cube with `preset`.
+    NewStage { preset: StagePreset }
+    /// Teleport to stage `id`.
+    TeleportStage { id: u32 }
+    /// Reset stage `id`.
+    ResetStage { id: u32 }
+    /// Clear structures inside stage `id`.
+    ClearStage { id: u32 }
+    /// Build preset `key` with rotation `rot`.
+    BuildPreset { key: str, rot: u8 }
+    /// Undo the last build.
+    BuildUndo
+}
+
+/// Client-side UI state for Synapse Studio and the Echo HUD Dock.
+pub struct StudioUi {
+    /// Whether Synapse Studio modal is open.
+    pub open: bool
+    /// Whether this mod currently owns the native local screen.
+    pub owns_screen: bool
+    /// Whether the Echo HUD Dock is visible during gameplay.
+    pub hud_visible: bool
+    /// Active tab in Synapse Studio.
+    pub tab: StudioTab
+    /// Draft text in the Chat prompt composer.
+    pub prompt_draft: str
+    /// Selected stage preset in the Stages tab.
+    pub stage_preset: StagePreset
+    /// Selected builder preset index (`0..7`).
+    pub build_sel: u64
+    /// Selected builder rotation (`0..3` -> 0/90/180/270 deg).
+    pub build_rot: u8
+    /// Live Echo HUD profile storing the Synapse dock widget layout.
+    pub hud_profile: Option<echo.HudProfile>
+    /// Live Echo Signal sampled once per HUD frame.
+    pub hud_signal: Option<echo.Signal<HudReading>>
+    /// Monotonic frame counter for `echo.Signal`.
+    pub frame: u64
+    /// Current agent status mirrored from `synapsed` or local push-to-talk.
+    pub status: AgentStatus
+    /// Elapsed seconds of active agent work.
+    pub elapsed_s: u32
+    /// Short status note from `synapsed`.
+    pub status_note: str
+    /// Live builder status name (`""` when idle).
+    pub build_name: str
+    /// Live builder placed block count.
+    pub build_placed: u64
+    /// Live builder total block count.
+    pub build_total: u64
+}
+
+priv fn dock_key() -> echo.Ref {
+    echo.Ref { id: "synapse:studio_dock", kind: "synapse:hud", version: 1u32 }
+}
+
+priv fn dock_default_widget() -> echo.Widget {
+    echo.Widget { horizontal: .End, vertical: .Start, scale: 100u32, visible: true }
+}
+
+/// Initializes Synapse Studio UI and its Echo HUD profile and signal.
+pub fn StudioUi.new() -> StudioUi {
+    let profile: Option<echo.HudProfile> = echo.HudProfile.open("synapse", .None).ok()
+    let key: echo.Ref = dock_key()
+    let signal: Option<echo.Signal<HudReading>> = echo.Signal.new<HudReading>(key, "Synapse", "")
+    StudioUi {
+        open: false,
+        owns_screen: false,
+        hud_visible: true,
+        tab: .Chat,
+        prompt_draft: "",
+        stage_preset: .Lab,
+        build_sel: 0u64,
+        build_rot: 0u8,
+        hud_profile: move profile,
+        hud_signal: move signal,
+        frame: 0u64,
+        status: .Idle,
+        elapsed_s: 0u32,
+        status_note: "Ready",
+        build_name: "",
+        build_placed: 0u64,
+        build_total: 0u64,
+    }
+}
+
+/// Parses a `synapse.status` config sync value (`"<state>|<sec>|<note>"`).
+pub fn StudioUi.sync_status(mut ui: StudioUi, encoded: str) {
+    let raw: str = encoded.trim()
+    if raw == "" { return }
+    let parts: Vec<str> = raw.split("|")
+    if parts.len() == 0u64 { return }
+    let s: str = ascii_lower(parts[0u64].trim())
+    ui.status = if s == "working" { .Working }
+        else if s == "hearing" || s == "transcribing" { .Hearing }
+        else if s == "listening" { .Listening }
+        else if s == "building" { .Building }
+        else if s == "failed" || s == "error" { .Failed }
+        else { .Idle }
+    if parts.len() >= 2u64 {
+        ui.elapsed_s = parse_u32_ascii(parts[1u64]) ?? 0u32
+    }
+    if parts.len() >= 3u64 {
+        let note: str = parts[2u64].trim()
+        if note != "" { ui.status_note = note }
+    }
+}
+
+/// Parses a `synapse.build` status sync value (`"<name>|<placed>|<total>"`).
+pub fn StudioUi.sync_build(mut ui: StudioUi, encoded: str) {
+    let raw: str = encoded.trim()
+    if raw == "" { return }
+    let parts: Vec<str> = raw.split("|")
+    if parts.len() < 3u64 { return }
+    ui.build_name = parts[0u64].trim()
+    ui.build_placed = (parse_u32_ascii(parts[1u64]) ?? 0u32).to_u64()
+    ui.build_total = (parse_u32_ascii(parts[2u64]) ?? 0u32).to_u64()
+}
+
+priv fn status_color(s: AgentStatus) -> u32 {
+    match s {
+        .Idle => C_MINT,
+        .Listening => C_CYAN,
+        .Hearing => C_GOLD,
+        .Working => C_GOLD,
+        .Building => C_CYAN,
+        .Failed => C_CORAL,
+    }
+}
+
+priv fn status_label(s: AgentStatus, elapsed_s: u32) -> str {
+    match s {
+        .Idle => "READY",
+        .Listening => "LISTENING",
+        .Hearing => if elapsed_s > 0u32 { "HEARING ${elapsed_s}s" } else { "HEARING" },
+        .Working => if elapsed_s > 0u32 { "WORKING ${elapsed_s}s" } else { "WORKING" },
+        .Building => "RELOADING",
+        .Failed => "ERROR",
+    }
+}
+
+priv fn ui_fill(x: f32, y: f32, w: f32, h: f32, color: u32) needs { marrow.Ui } {
+    if w <= 0.0f32 || h <= 0.0f32 { return }
+    marrow.Ui.surface(marrow.rect(x, y, w, h), marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT, rgba0: color, rgba1: 0u32,
+        radius_px: 0, border_half_px: 0, uv: (0, 0, 0, 0), aux: (0, 0, 0, 0), flags: 0u8,
+    })
+}
+
+priv fn ui_bevel(x: f32, y: f32, w: f32, h: f32, face: u32, hi: u32, lo: u32) needs { marrow.Ui } {
+    ui_fill(x, y, w, h, face)
+    ui_fill(x, y, w, 1.0f32, hi)
+    ui_fill(x, y, 1.0f32, h, hi)
+    ui_fill(x, y + h - 1.0f32, w, 1.0f32, lo)
+    ui_fill(x + w - 1.0f32, y, 1.0f32, h, lo)
+}
+
+priv fn ui_well(x: f32, y: f32, w: f32, h: f32) needs { marrow.Ui } {
+    ui_bevel(x, y, w, h, C_WELL, C_EDGE, 0x3A4C5BFFu32)
+}
+
+priv fn ui_text(id: str, text: str, x: f32, y: f32, color: u32) needs { marrow.Ui } {
+    marrow.Ui.glyph_run(id, text, x, y, 0u8, 1.0f32, color, marrow.GLYPH_FLAG_SHADOW)
+}
+
+priv fn ui_text_clipped(id: str, text: str, x: f32, y: f32, w: f32, color: u32) needs { marrow.Ui } {
+    if w <= 2.0f32 { return }
+    marrow.Ui.push_clip(marrow.rect(x, y, w, 11.0f32))
+    ui_text(id, text, x, y, color)
+    marrow.Ui.pop_clip()
+}
+
+priv fn ui_btn(id: str, text: str, x: f32, y: f32, w: f32, h: f32, tone: u8) -> bool needs { marrow.Ui } {
+    let r: marrow.Rect = marrow.rect(x, y, w, h)
+    let ev: marrow.Interaction = marrow.Ui.sense(id, .Button, text, r)
+    let face: u32 = if tone == 1u8 {
+        if ev.hovered { C_PRI_HOV } else { C_PRI }
+    } else if tone == 2u8 {
+        if ev.hovered { C_DANGER_HOV } else { C_DANGER }
+    } else {
+        if ev.hovered { C_BTN_HOV } else { C_BTN }
+    }
+    let hi: u32 = if tone == 1u8 { 0x62C9A6FFu32 } else if tone == 2u8 { 0xD86878FFu32 } else { C_BEVEL_HI }
+    ui_fill(x - 1.0f32, y - 1.0f32, w + 2.0f32, h + 2.0f32, if ev.hovered { C_INK } else { C_EDGE })
+    ui_bevel(x, y, w, h, face, hi, C_BEVEL_LO)
+    let tw: f32 = marrow.Ui.measure_text(text, 0u8, 1.0f32, 0u8)
+    let tx: f32 = x + std.f32.floor((w - tw) * 0.5f32)
+    let ty: f32 = y + std.f32.floor((h - 8.0f32) * 0.5f32)
+    marrow.Ui.push_clip(r)
+    ui_text("${id}.lbl", text, tx, ty, C_INK)
+    marrow.Ui.pop_clip()
+    ev.clicked
+}
+
+// Custom pixel-art Synapse neural triad emblem (16x14 logical px).
+priv fn draw_synapse_emblem(x: f32, y: f32, accent: u32) needs { marrow.Ui } {
+    ui_fill(x + 2.0f32, y + 6.0f32, 12.0f32, 2.0f32, 0x396E64FFu32)
+    ui_fill(x + 7.0f32, y + 2.0f32, 2.0f32, 10.0f32, 0x396E64FFu32)
+    ui_fill(x, y + 5.0f32, 4.0f32, 4.0f32, accent)
+    ui_fill(x + 12.0f32, y + 5.0f32, 4.0f32, 4.0f32, accent)
+    ui_fill(x + 6.0f32, y, 4.0f32, 4.0f32, C_GOLD)
+    ui_fill(x + 6.0f32, y + 10.0f32, 4.0f32, 4.0f32, C_CYAN)
+    ui_fill(x + 6.0f32, y + 5.0f32, 4.0f32, 4.0f32, C_INK)
+}
+
+/// Computes the centered Synapse Studio panel bounds using `echo.Panel.place`.
+@budget(max_heap_allocs: 0)
+pub fn studio_bounds(sw: f32, sh: f32) -> Option<echo.Bounds> {
+    let panel: echo.Panel = echo.Panel {
+        width: 420.0f32, height: 256.0f32, min_width: 288.0f32, min_height: 210.0f32,
+        horizontal: .Center, vertical: .Center,
+    }
+    let safe: echo.Insets = echo.Insets { left: 8.0f32, right: 8.0f32, top: 8.0f32, bottom: 8.0f32 }
+    panel.place(sw, sh, safe)
+}
+
+/// Renders the compact Echo HUD Dock in the corner during active gameplay.
+pub fn StudioUi.draw_hud_dock(mut ui: StudioUi, threads: ThreadDeck, stages: StageDeck) needs { marrow.Ui } {
+    if !ui.hud_visible { return }
+    ui.frame += 1u64
+    let pct: u32 = if ui.build_total > 0u64 && ui.build_placed < ui.build_total {
+        std.num.min(100u64, (ui.build_placed * 100u64) / ui.build_total).to_u32()
+    } else {
+        0u32
+    }
+    let reading: HudReading = HudReading {
+        status: ui.status,
+        thread_id: threads.active_id,
+        stage_id: stages.active_id,
+        elapsed_s: ui.elapsed_s,
+        build_pct: pct,
+    }
+    let cur: HudReading = match ui.hud_signal.take() {
+        .Some(sig) => {
+            let _: bool = sig.sample(ui.frame, || .Some(reading))
+            let val: HudReading = if sig.read(ui.frame) is .Some(v) {
+                HudReading { status: v.status, thread_id: v.thread_id, stage_id: v.stage_id, elapsed_s: v.elapsed_s, build_pct: v.build_pct }
+            } else {
+                reading
+            }
+            ui.hud_signal = .Some(move sig)
+            val
+        },
+        .None => reading,
+    }
+
+    let (sw, sh): (f32, f32) = marrow.Ui.viewport()
+    let safe: echo.Insets = echo.Insets { left: 8.0f32, top: 8.0f32, right: 8.0f32, bottom: 48.0f32 }
+    let has_bar: bool = cur.build_pct > 0u32 && cur.build_pct < 100u32
+    let h: f32 = if has_bar { 64.0f32 } else { 52.0f32 }
+    let panel: echo.Panel = echo.Panel { width: 158.0f32, height: h, min_width: 120.0f32, min_height: h }
+    let widget: echo.Widget = match ui.hud_profile {
+        .Some(prof) => prof.get(dock_key(), dock_default_widget()),
+        .None => dock_default_widget(),
+    }
+    let .Some(r) = widget.place(sw, sh, panel, safe) else { return }
+
+    let accent: u32 = status_color(cur.status)
+    ui_fill(r.x - 1.0f32, r.y - 1.0f32, r.w + 2.0f32, r.h + 2.0f32, C_EDGE)
+    ui_fill(r.x, r.y, r.w, r.h, C_HUD_BG)
+    ui_fill(r.x, r.y, 2.0f32, r.h, accent)
+
+    let lx: f32 = r.x + 7.0f32
+    let lw: f32 = r.w - 12.0f32
+    ui_text_clipped("hud.title", "SYNAPSES", lx, r.y + 5.0f32, 58.0f32, C_MINT)
+    let badge: str = status_label(cur.status, cur.elapsed_s)
+    ui_text_clipped("hud.state", badge, lx + 60.0f32, r.y + 5.0f32, lw - 60.0f32, accent)
+
+    let t_line: str = "#${cur.thread_id} ${threads.active_title()}"
+    ui_text_clipped("hud.thread", t_line, lx, r.y + 17.0f32, lw, C_INK)
+
+    let s_line: str = match stages.active() {
+        .Some(st) => "Stage: ${st.name}",
+        .None => "Stage: overworld",
+    }
+    ui_text_clipped("hud.stage", s_line, lx, r.y + 28.0f32, lw, C_MUTED)
+
+    if has_bar {
+        let bx: f32 = lx
+        let by: f32 = r.y + 40.0f32
+        let bw: f32 = lw
+        ui_fill(bx, by, bw, 5.0f32, C_WELL)
+        ui_fill(bx, by, std.f32.floor(bw * cur.build_pct.to_f32() / 100.0f32), 5.0f32, C_CYAN)
+        ui_text_clipped("hud.build", "Build ${ui.build_name} ${cur.build_pct}%", lx, r.y + 48.0f32, lw, C_CYAN)
+    } else {
+        ui_text_clipped("hud.hint", "[J] Studio   [R] Talk", lx, r.y + 40.0f32, lw, 0x7A93A2FFu32)
+    }
+}
+
+/// Renders the interactive Synapse Studio modal screen and returns any player action.
+pub fn StudioUi.draw_studio(mut ui: StudioUi, threads: ThreadDeck, stages: StageDeck) -> UiAction needs { marrow.Ui } {
+    marrow.Ui.capture_mouse()
+    let (sw, sh): (f32, f32) = marrow.Ui.viewport()
+    ui_fill(0.0f32, 0.0f32, sw, sh, C_BACKDROP)
+
+    let .Some(r) = studio_bounds(sw, sh) else {
+        if ui_btn("syn.close_small", "Close", 8.0f32, 8.0f32, 54.0f32, 18.0f32, 0u8) { return .Close }
+        return .None
+    }
+
+    // Outer frame & drop shadow.
+    ui_fill(r.x + 3.0f32, r.y + 3.0f32, r.w, r.h, C_SHADOW)
+    ui_fill(r.x, r.y, r.w, r.h, C_EDGE)
+    ui_bevel(r.x + 1.0f32, r.y + 1.0f32, r.w - 2.0f32, r.h - 2.0f32, C_SLATE, C_BEVEL_HI, C_BEVEL_LO)
+
+    // Header bar.
+    let hx: f32 = r.x + 3.0f32
+    let hy: f32 = r.y + 3.0f32
+    let hw: f32 = r.w - 6.0f32
+    let accent: u32 = status_color(ui.status)
+    ui_fill(hx, hy, hw, 28.0f32, C_HEADER)
+    ui_fill(hx, hy + 28.0f32, hw, 1.0f32, C_EDGE)
+    draw_synapse_emblem(hx + 8.0f32, hy + 7.0f32, accent)
+    ui_text("syn.brand", "SYNAPSES", hx + 30.0f32, hy + 10.0f32, C_MINT)
+    ui_fill(hx + 86.0f32, hy + 7.0f32, 1.0f32, 14.0f32, 0x3D5260FFu32)
+    ui_text_clipped("syn.status", status_label(ui.status, ui.elapsed_s), hx + 93.0f32, hy + 10.0f32, 92.0f32, accent)
+
+    let hud_lbl: str = if ui.hud_visible { "HUD: ON" } else { "HUD: OFF" }
+    if ui_btn("syn.hud_btn", hud_lbl, hx + hw - 84.0f32, hy + 5.0f32, 56.0f32, 18.0f32, 0u8) {
+        return .ToggleHud
+    }
+    if ui_btn("syn.close", "X", hx + hw - 23.0f32, hy + 5.0f32, 18.0f32, 18.0f32, 0u8) {
+        return .Close
+    }
+
+    // Body split: Left thread rail + right workspace.
+    let by: f32 = hy + 34.0f32
+    let bh: f32 = r.h - 56.0f32
+    let rail_w: f32 = 108.0f32
+    let rx: f32 = hx + 5.0f32
+    let mx: f32 = rx + rail_w + 7.0f32
+    let mw: f32 = hw - rail_w - 17.0f32
+
+    // Left Rail: [+ New Thread] + scrollable thread list.
+    if ui_btn("syn.new_thread", "+ New Thread", rx, by, rail_w, 18.0f32, 1u8) {
+        return .NewThread { title: "" }
+    }
+    let list_y: f32 = by + 23.0f32
+    let list_h: f32 = bh - 23.0f32
+    ui_well(rx, list_y, rail_w, list_h)
+    let list_area: marrow.Rect = marrow.rect(rx + 2.0f32, list_y + 2.0f32, rail_w - 4.0f32, list_h - 4.0f32)
+    let row_h: f32 = 22.0f32
+    let content_h: f32 = threads.items.len().to_f32() * row_h
+    let scroll_t: f32 = if content_h > list_area.h {
+        marrow.Ui.scroll_offset("syn.threads", list_area, content_h, list_area.h, row_h)
+    } else {
+        0.0f32
+    }
+    marrow.Ui.push_clip(list_area)
+    let picked_thread: u32 = 0u32
+    for i in 0u64..threads.items.len() {
+        let th: Thread = threads.items[i]
+        let ry: f32 = list_area.y + i.to_f32() * row_h - scroll_t
+        if ry + row_h < list_area.y || ry > list_area.y + list_area.h { continue }
+        let row_r: marrow.Rect = marrow.rect(list_area.x, ry, list_area.w, row_h - 1.0f32)
+        let ev: marrow.Interaction = marrow.Ui.sense("syn.th.${th.id}", .Button, th.title, row_r)
+        let active: bool = th.id == threads.active_id
+        let bg: u32 = if active { C_ROW_ACT } else if ev.hovered { C_ROW_HOV } else { C_WELL }
+        ui_fill(row_r.x, row_r.y, row_r.w, row_r.h, bg)
+        if active { ui_fill(row_r.x, row_r.y, 2.0f32, row_r.h, C_MINT) }
+        ui_text_clipped("syn.th.t.${th.id}", th.title, row_r.x + 5.0f32, row_r.y + 3.0f32, row_r.w - 8.0f32, if active { C_INK } else { C_MUTED })
+        ui_text_clipped("syn.th.m.${th.id}", "#${th.id}  ${th.messages.len()} msg", row_r.x + 5.0f32, row_r.y + 12.0f32, row_r.w - 8.0f32, 0x6F8796FFu32)
+        if ev.clicked { picked_thread = th.id }
+    }
+    marrow.Ui.pop_clip()
+    if picked_thread > 0u32 && picked_thread != threads.active_id {
+        return .SwitchThread { id: picked_thread }
+    }
+
+    // Top Tabs in Right Pane: Chat | Stages | Builder.
+    let tab_w: f32 = std.f32.floor((mw - 8.0f32) / 3.0f32)
+    if ui_btn("syn.tab.chat", "Chat", mx, by, tab_w, 18.0f32, if ui.tab == .Chat { 1u8 } else { 0u8 }) {
+        ui.tab = .Chat
+    }
+    if ui_btn("syn.tab.stages", "Stages (${stages.items.len()})", mx + tab_w + 4.0f32, by, tab_w, 18.0f32, if ui.tab == .Stages { 1u8 } else { 0u8 }) {
+        ui.tab = .Stages
+    }
+    if ui_btn("syn.tab.builder", "Builder", mx + (tab_w + 4.0f32) * 2.0f32, by, mw - (tab_w + 4.0f32) * 2.0f32, 18.0f32, if ui.tab == .Builder { 1u8 } else { 0u8 }) {
+        ui.tab = .Builder
+    }
+
+    let pane_y: f32 = by + 23.0f32
+    let pane_h: f32 = bh - 23.0f32
+
+    // Footer status strip.
+    let fy: f32 = r.y + r.h - 15.0f32
+    ui_text_clipped("syn.footer", "[Enter] Send   [Esc] Close   [J] Toggle Studio   [R] Push-to-Talk", rx, fy, hw - 10.0f32, 0x7A93A2FFu32)
+
+    match ui.tab {
+        .Chat => draw_chat_tab(mut ui, threads, mx, pane_y, mw, pane_h),
+        .Stages => draw_stages_tab(mut ui, stages, mx, pane_y, mw, pane_h),
+        .Builder => draw_builder_tab(mut ui, stages, mx, pane_y, mw, pane_h),
+    }
+}
+
+priv fn draw_chat_tab(mut ui: StudioUi, threads: ThreadDeck, x: f32, y: f32, w: f32, h: f32) -> UiAction needs { marrow.Ui } {
+    let feed_h: f32 = h - 42.0f32
+    ui_well(x, y, w, feed_h)
+    let area: marrow.Rect = marrow.rect(x + 4.0f32, y + 4.0f32, w - 8.0f32, feed_h - 8.0f32)
+    let msgs: Vec<ThreadMsg> = match threads.index_of(threads.active_id) {
+        .Some(idx) => {
+            let copy: Vec<ThreadMsg> = Vec.new<ThreadMsg>()
+            for k in 0u64..threads.items[idx].messages.len() {
+                copy.push(ThreadMsg { role: threads.items[idx].messages[k].role, text: threads.items[idx].messages[k].text.clone() })
+            }
+            move copy
+        },
+        .None => Vec.new<ThreadMsg>(),
+    }
+
+    let line_h: f32 = 31.0f32
+    let total_h: f32 = msgs.len().to_f32() * line_h
+    let scroll: f32 = if total_h > area.h {
+        marrow.Ui.scroll_offset("syn.chat", area, total_h, area.h, line_h)
+    } else {
+        0.0f32
+    }
+    marrow.Ui.push_clip(area)
+    for i in 0u64..msgs.len() {
+        let my: f32 = area.y + i.to_f32() * line_h - scroll
+        if my + line_h < area.y || my > area.y + area.h { continue }
+        let (tag, col): (str, u32) = match msgs[i].role {
+            .Player => ("YOU", C_GOLD),
+            .Agent => ("AGENT", C_MINT),
+            .System => ("SYNAPSE", C_CYAN),
+        }
+        ui_text("syn.m.r.${i}", tag, area.x, my, col)
+        let txt: str = msgs[i].text
+        if txt.len() <= 46u64 {
+            ui_text_clipped("syn.m.t.${i}", txt, area.x, my + 10.0f32, area.w, C_INK)
+        } else {
+            let split: u64 = 46u64
+            while split > 20u64 && txt.byte(split) != ' ' { split -= 1u64 }
+            if txt.byte(split) != ' ' { split = 46u64 }
+            ui_text_clipped("syn.m.t1.${i}", txt[0u64..split].trim(), area.x, my + 10.0f32, area.w, C_INK)
+            ui_text_clipped("syn.m.t2.${i}", txt[split..].trim(), area.x, my + 20.0f32, area.w, C_INK)
+        }
+    }
+    marrow.Ui.pop_clip()
+
+    // Quick-prompt chips row.
+    let qy: f32 = y + feed_h + 4.0f32
+    let qw: f32 = std.f32.floor((w - 8.0f32) / 3.0f32)
+    if ui_btn("syn.q.stage", "New Lab Stage", x, qy, qw, 14.0f32, 0u8) {
+        return .NewStage { preset: .Lab }
+    }
+    if ui_btn("syn.q.citadel", "Build Citadel", x + qw + 4.0f32, qy, qw, 14.0f32, 0u8) {
+        return .BuildPreset { key: "citadel", rot: 0u8 }
+    }
+    if ui_btn("syn.q.set", "Film Set", x + (qw + 4.0f32) * 2.0f32, qy, w - (qw + 4.0f32) * 2.0f32, 14.0f32, 0u8) {
+        return .BuildPreset { key: "film_set", rot: 0u8 }
+    }
+
+    // Prompt text input + Send / Stop button.
+    let iy: f32 = qy + 18.0f32
+    let btn_w: f32 = 52.0f32
+    let box_w: f32 = w - btn_w - 6.0f32
+    ui_well(x, iy, box_w, 19.0f32)
+    let input_r: marrow.Rect = marrow.rect(x + 2.0f32, iy + 2.0f32, box_w - 4.0f32, 15.0f32)
+    let res: marrow.InputResult = marrow.Ui.text_edit("syn.prompt", ui.prompt_draft, "Ask your agent...", 400u32, input_r, 0u8)
+    ui.prompt_draft = res.value
+
+    let busy: bool = ui.status == .Working || ui.status == .Hearing
+    if busy {
+        if ui_btn("syn.stop", "Stop", x + box_w + 5.0f32, iy, btn_w, 19.0f32, 2u8) {
+            return .CancelJob
+        }
+    } else {
+        let clicked: bool = ui_btn("syn.send", "Send", x + box_w + 5.0f32, iy, btn_w, 19.0f32, 1u8)
+        if (clicked || res.submitted) && ui.prompt_draft.trim() != "" {
+            let text: str = ui.prompt_draft.trim()
+            ui.prompt_draft = ""
+            return .SendPrompt { text }
+        }
+    }
+    .None
+}
+
+priv fn draw_stages_tab(mut ui: StudioUi, stages: StageDeck, x: f32, y: f32, w: f32, h: f32) -> UiAction needs { marrow.Ui } {
+    ui_text("syn.st.lbl", "Workspace Cube Preset:", x, y + 1.0f32, C_MUTED)
+    let presets: [StagePreset; 6] = [.Lab, .Grass, .Studio, .Night, .Arena, .Void]
+    let pw: f32 = std.f32.floor((w - 10.0f32) / 3.0f32)
+    for i in 0u64..6u64 {
+        let col: f32 = (i % 3u64).to_f32()
+        let row: f32 = (i / 3u64).to_f32()
+        let px: f32 = x + col * (pw + 5.0f32)
+        let py: f32 = y + 13.0f32 + row * 19.0f32
+        let p: StagePreset = presets[i]
+        let tone: u8 = if ui.stage_preset == p { 1u8 } else { 0u8 }
+        if ui_btn("syn.stp.${p.key()}", p.label(), px, py, pw, 16.0f32, tone) {
+            ui.stage_preset = p
+        }
+    }
+
+    let create_y: f32 = y + 54.0f32
+    if ui_btn("syn.st.new", "+ Create ${ui.stage_preset.label()} & Teleport", x, create_y, w, 19.0f32, 1u8) {
+        return .NewStage { preset: ui.stage_preset }
+    }
+
+    // Active stages list.
+    let ly: f32 = create_y + 24.0f32
+    let lh: f32 = h - 78.0f32
+    ui_well(x, ly, w, lh)
+    let area: marrow.Rect = marrow.rect(x + 3.0f32, ly + 3.0f32, w - 6.0f32, lh - 6.0f32)
+    if stages.items.len() == 0u64 {
+        ui_text_clipped("syn.st.empty", "No workspace cubes yet. Create one above for a clean 48x32x48 set.", area.x + 4.0f32, area.y + 8.0f32, area.w - 8.0f32, C_MUTED)
+        return .None
+    }
+    let row_h: f32 = 24.0f32
+    let total_h: f32 = stages.items.len().to_f32() * row_h
+    let scroll: f32 = if total_h > area.h {
+        marrow.Ui.scroll_offset("syn.stages", area, total_h, area.h, row_h)
+    } else {
+        0.0f32
+    }
+    marrow.Ui.push_clip(area)
+    let out: UiAction = .None
+    for i in 0u64..stages.items.len() {
+        let st: Stage = stages.items[i]
+        let ry: f32 = area.y + i.to_f32() * row_h - scroll
+        if ry + row_h < area.y || ry > area.y + area.h { continue }
+        let active: bool = st.id == stages.active_id
+        ui_fill(area.x, ry, area.w, row_h - 2.0f32, if active { C_ROW_ACT } else { 0x16202AFFu32 })
+        if active { ui_fill(area.x, ry, 2.0f32, row_h - 2.0f32, C_MINT) }
+        ui_text_clipped("syn.st.n.${st.id}", "${st.name} (${st.ox},${st.oy},${st.oz})", area.x + 5.0f32, ry + 7.0f32, area.w - 114.0f32, C_INK)
+        if ui_btn("syn.st.tp.${st.id}", "TP", area.x + area.w - 106.0f32, ry + 3.0f32, 26.0f32, 16.0f32, 1u8) {
+            out = .TeleportStage { id: st.id }
+        }
+        if ui_btn("syn.st.clr.${st.id}", "Clear", area.x + area.w - 76.0f32, ry + 3.0f32, 34.0f32, 16.0f32, 0u8) {
+            out = .ClearStage { id: st.id }
+        }
+        if ui_btn("syn.st.rst.${st.id}", "Reset", area.x + area.w - 38.0f32, ry + 3.0f32, 36.0f32, 16.0f32, 0u8) {
+            out = .ResetStage { id: st.id }
+        }
+    }
+    marrow.Ui.pop_clip()
+    out
+}
+
+priv fn draw_builder_tab(mut ui: StudioUi, stages: StageDeck, x: f32, y: f32, w: f32, h: f32) -> UiAction needs { marrow.Ui } {
+    let presets: Vec<PresetInfo> = builder_presets()
+    if ui.build_sel >= presets.len() { ui.build_sel = 0u64 }
+    let list_w: f32 = std.f32.floor(w * 0.44f32)
+    let info_x: f32 = x + list_w + 6.0f32
+    let info_w: f32 = w - list_w - 6.0f32
+
+    // Left preset list.
+    ui_well(x, y, list_w, h)
+    let area: marrow.Rect = marrow.rect(x + 2.0f32, y + 2.0f32, list_w - 4.0f32, h - 4.0f32)
+    let row_h: f32 = 20.0f32
+    let total_h: f32 = presets.len().to_f32() * row_h
+    let scroll: f32 = if total_h > area.h {
+        marrow.Ui.scroll_offset("syn.bld", area, total_h, area.h, row_h)
+    } else {
+        0.0f32
+    }
+    marrow.Ui.push_clip(area)
+    for i in 0u64..presets.len() {
+        let p: PresetInfo = presets[i]
+        let ry: f32 = area.y + i.to_f32() * row_h - scroll
+        if ry + row_h < area.y || ry > area.y + area.h { continue }
+        let row_r: marrow.Rect = marrow.rect(area.x, ry, area.w, row_h - 1.0f32)
+        let ev: marrow.Interaction = marrow.Ui.sense("syn.bp.${p.key}", .Button, p.title, row_r)
+        let sel: bool = i == ui.build_sel
+        ui_fill(row_r.x, row_r.y, row_r.w, row_r.h, if sel { C_ROW_ACT } else if ev.hovered { C_ROW_HOV } else { C_WELL })
+        if sel { ui_fill(row_r.x, row_r.y, 2.0f32, row_r.h, C_MINT) }
+        ui_text_clipped("syn.bp.t.${p.key}", p.title, row_r.x + 5.0f32, row_r.y + 5.0f32, row_r.w - 8.0f32, if sel { C_INK } else { C_MUTED })
+        if ev.clicked { ui.build_sel = i }
+    }
+    marrow.Ui.pop_clip()
+
+    // Right Echo Blueprint inspector card.
+    let sel_p: PresetInfo = presets[ui.build_sel]
+    ui_well(info_x, y, info_w, h - 46.0f32)
+    let ix: f32 = info_x + 6.0f32
+    let iw: f32 = info_w - 12.0f32
+    ui_text_clipped("syn.bi.title", sel_p.title, ix, y + 6.0f32, iw, C_GOLD)
+    ui_text_clipped("syn.bi.dim", "Size: ${sel_p.width}x${sel_p.height}x${sel_p.depth}  (~${sel_p.est_blocks} blk)", ix, y + 18.0f32, iw, C_CYAN)
+    ui_text_clipped("syn.bi.desc", sel_p.summary, ix, y + 30.0f32, iw, C_INK)
+
+    // Inspect compiled Echo Blueprint materials.
+    let mat_y: f32 = y + 46.0f32
+    if preset_echo_blueprint(sel_p.key) is .Some(bp) {
+        let parts: [echo.BlockPart] = bp.parts()
+        ui_text_clipped("syn.bi.ec", "Echo Blueprint: ${parts.len()} materials", ix, mat_y, iw, C_MINT)
+        let shown: u64 = std.num.min(parts.len(), 4u64)
+        for k in 0u64..shown {
+            ui_text_clipped("syn.bi.m.${k}", "- ${parts[k].name}", ix + 2.0f32, mat_y + 12.0f32 + k.to_f32() * 10.0f32, iw - 4.0f32, C_MUTED)
+        }
+    }
+
+    let target_lbl: str = match stages.active() {
+        .Some(st) => "Target: ${st.name}",
+        .None => "Target: In front of player",
+    }
+    ui_text_clipped("syn.bi.tgt", target_lbl, ix, y + h - 58.0f32, iw, C_MUTED)
+
+    // Action buttons: Rotate, Undo, Build!
+    let by1: f32 = y + h - 41.0f32
+    let half_w: f32 = std.f32.floor((info_w - 4.0f32) * 0.5f32)
+    let deg: u32 = ui.build_rot.to_u32() * 90u32
+    if ui_btn("syn.b.rot", "Rot: ${deg}d", info_x, by1, half_w, 17.0f32, 0u8) {
+        ui.build_rot = (ui.build_rot + 1u8) & 3u8
+    }
+    if ui_btn("syn.b.undo", "Undo", info_x + half_w + 4.0f32, by1, info_w - half_w - 4.0f32, 17.0f32, 2u8) {
+        return .BuildUndo
+    }
+    let by2: f32 = by1 + 21.0f32
+    if ui_btn("syn.b.go", "Build ${sel_p.title}", info_x, by2, info_w, 19.0f32, 1u8) {
+        return .BuildPreset { key: sel_p.key.clone(), rot: ui.build_rot }
+    }
+    .None
+}

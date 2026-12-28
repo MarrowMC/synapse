@@ -1,0 +1,176 @@
+/// Multi-thread conversation state for `synapsed`.
+namespace synapsed
+
+/// Maximum threads kept in memory.
+pub const MAX_THREADS: u64 = 32u64
+
+/// One conversation thread between the player and their coding agent.
+pub struct Thread {
+    /// Monotonic thread ID (starts at 1).
+    pub id: u32
+    /// Display title shown in chat and Synapse Studio.
+    pub title: str
+    /// Whether this thread already has an active agent session to continue.
+    pub met: bool
+    /// Number of exchanges recorded on this thread.
+    pub turns: u32
+}
+
+/// Manages all threads and which thread is currently active.
+pub struct ThreadStore {
+    /// Open threads in creation order.
+    pub items: Vec<Thread>
+    /// Currently active thread ID.
+    pub active_id: u32
+    /// Next thread ID to allocate.
+    pub next_id: u32
+    /// Monotonic sequence counter for `synapse.reply` config syncs.
+    pub reply_seq: u64
+}
+
+/// Starts with one default `"Main"` thread.
+pub fn ThreadStore.new() -> ThreadStore {
+    let items: Vec<Thread> = Vec.new<Thread>()
+    items.push(Thread { id: 1u32, title: "Main", met: false, turns: 0u32 })
+    ThreadStore { items: move items, active_id: 1u32, next_id: 2u32, reply_seq: 0u64 }
+}
+
+priv fn clean_thread_title(raw: str, id: u32) -> str {
+    let t: str = tidy(raw, 28u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..t.len() {
+        let b: u8 = t.byte(i)
+        if b == '|' || b == ';' || b == ':' { out.push_byte(' ') } else { out.push_byte(b) }
+    }
+    let s: str = out.into_str_lossy().trim()
+    if s == "" { "Thread #${id}" } else { s }
+}
+
+/// Finds a thread index by ID.
+pub fn ThreadStore.index_of(store: ThreadStore, id: u32) -> Option<u64> {
+    for i in 0u64..store.items.len() {
+        if store.items[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Creates a new thread (or uses `requested_id` if non-zero and unused) and switches to it.
+pub fn ThreadStore.create(mut store: ThreadStore, requested_id: u32, raw_title: str) -> u32 {
+    if requested_id > 0u32 && store.index_of(requested_id) is .Some(idx) {
+        if raw_title.trim() != "" { store.items[idx].title = clean_thread_title(raw_title, requested_id) }
+        store.active_id = requested_id
+        return requested_id
+    }
+    if store.items.len() >= MAX_THREADS {
+        let kept: Vec<Thread> = Vec.with_capacity<Thread>(MAX_THREADS)
+        for i in 1u64..store.items.len() {
+            let t: Thread = store.items[i]
+            kept.push(Thread { id: t.id, title: t.title.clone(), met: t.met, turns: t.turns })
+        }
+        store.items = move kept
+    }
+    let id: u32 = if requested_id > 0u32 {
+        if requested_id >= store.next_id { store.next_id = requested_id + 1u32 }
+        requested_id
+    } else {
+        let nid: u32 = store.next_id
+        store.next_id += 1u32
+        nid
+    }
+    let title: str = clean_thread_title(raw_title, id)
+    store.items.push(Thread { id, title, met: false, turns: 0u32 })
+    store.active_id = id
+    id
+}
+
+/// Switches the active thread to `id`. Returns `false` if not found.
+pub fn ThreadStore.switch_to(mut store: ThreadStore, id: u32) -> bool {
+    if store.index_of(id) is .None { return false }
+    store.active_id = id
+    true
+}
+
+/// Active thread's display title.
+pub fn ThreadStore.active_title(store: ThreadStore) -> str {
+    if store.index_of(store.active_id) is .Some(idx) { return store.items[idx].title.clone() }
+    "Main"
+}
+
+/// Whether the active thread already has a conversation to continue.
+pub fn ThreadStore.active_met(store: ThreadStore) -> bool {
+    if store.index_of(store.active_id) is .Some(idx) { return store.items[idx].met }
+    false
+}
+
+/// Marks the active thread as having completed a turn.
+pub fn ThreadStore.mark_met(mut store: ThreadStore) {
+    if store.index_of(store.active_id) is .Some(idx) {
+        store.items[idx].met = true
+        store.items[idx].turns += 1u32
+    }
+}
+
+/// Auto-titles an untitled active thread from its first prompt.
+pub fn ThreadStore.note_prompt(mut store: ThreadStore, text: str) {
+    if store.index_of(store.active_id) is .Some(idx) {
+        if store.items[idx].title.starts_with("Thread #") {
+            store.items[idx].title = clean_thread_title(text, store.items[idx].id)
+        }
+    }
+}
+
+/// Encodes the thread list for `POST /config` (`synapse.threads`), capped to 250 bytes.
+pub fn ThreadStore.encode_list(store: ThreadStore) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..store.items.len() {
+        let th: Thread = store.items[i]
+        let entry: str = "${th.id}:${th.title}"
+        let extra: u64 = entry.len() + (if b.len() > 0u64 { 1u64 } else { 0u64 })
+        if b.len() + extra > 250u64 { break }
+        if b.len() > 0u64 { b.push_byte(';') }
+        b.push_str(entry)
+    }
+    b.into_str_lossy()
+}
+
+/// Encodes a reply sync payload for `POST /config` (`synapse.reply`), capped to 250 bytes.
+pub fn ThreadStore.next_reply_sync(mut store: ThreadStore, role: str, text: str) -> str {
+    store.reply_seq += 1u64
+    let prefix: str = "${store.reply_seq}|${store.active_id}|${role}|"
+    let budget: u64 = if 250u64 > prefix.len() { 250u64 - prefix.len() } else { 16u64 }
+    let body: str = tidy(text, budget)
+    "${prefix}${body}"
+}
+
+/// Formats a human-readable summary of all threads for MCP `thread_list`.
+pub fn ThreadStore.describe(store: ThreadStore) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("Active thread: #${store.active_id} (${store.active_title()})\n")
+    for i in 0u64..store.items.len() {
+        let th: Thread = store.items[i]
+        let star: str = if th.id == store.active_id { "*" } else { " " }
+        b.push_str("${star} #${th.id}: ${th.title} (turns=${th.turns})\n")
+    }
+    b.into_str_lossy()
+}
+
+/// Parses an optional `"<thread_id>|<text>"` payload from `TAG_PROMPT`.
+pub fn parse_prompt_payload(raw: str) -> (u32, str) {
+    let sep: u64 = raw.find("|") ?? raw.len()
+    if sep == raw.len() || sep == 0u64 || sep > 8u64 { return (0u32, raw.clone()) }
+    let .Some(id) = parse_u32_simple(raw[0u64..sep]) else { return (0u32, raw.clone()) }
+    (id, raw[sep + 1u64..].clone())
+}
+
+/// Parses an unsigned base-10 integer.
+pub fn parse_u32_simple(s: str) -> Option<u32> {
+    let t: str = s.trim()
+    if t.len() == 0u64 || t.len() > 9u64 { return .None }
+    let acc: u32 = 0u32
+    for i in 0u64..t.len() {
+        let b: u8 = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u32 + (b - '0').to_u32()
+    }
+    .Some(acc)
+}

@@ -1,0 +1,224 @@
+namespace synapse
+
+priv fn type_command(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, text: str) needs { marrow.Core, marrow.Ui, marrow.Net } {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.current_command_text = text.clone()
+        st.event_cancelled = false
+    })
+    on_client_command()
+}
+
+priv fn cancelled(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| { st.event_cancelled })
+}
+
+priv fn last_message(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> str {
+    std.sync.Shared.with_mutex<marrow.SimState, str>(s, |mut st: marrow.SimState| {
+        let n: u64 = st.local_messages.len()
+        if n == 0u64 { "" } else { st.local_messages[n - 1u64].text.clone() }
+    })
+}
+
+test "commands match /synapses plus /synapse and /syn aliases, while /ai is removed" {
+    assert parse_command("gamemode creative") is .None
+    assert parse_command("synapsesx foo") is .None
+    assert parse_command("ai make the fog warmer") is .None
+    assert parse_command("ai") is .None
+    assert parse_command("synapses") is .Some(.OpenStudio)
+    assert parse_command("synapses ui") is .Some(.OpenStudio)
+    assert parse_command("synapses help") is .Some(.Usage)
+    assert parse_command("synapse hud") is .Some(.ToggleHud)
+    assert parse_command("syn status") is .Some(.Status)
+    assert parse_command("synapses stop") is .Some(.Cancel)
+    assert parse_command("synapses new Castle Test") is .Some(.ThreadNew { title: "Castle Test" })
+    assert parse_command("synapses thread 2") is .Some(.ThreadSwitch { query: "2" })
+    assert parse_command("synapses stage new studio Film Set") is .Some(.StageNew { preset: "studio", name: "Film Set" })
+    assert parse_command("synapses cube tp 1") is .Some(.StageTeleport { query: "1" })
+    assert parse_command("synapses build citadel 90") is .Some(.BuildPreset { preset: "citadel", rot: 1u8 })
+    assert parse_command("synapses build undo") is .Some(.BuildUndo)
+    match parse_command("  synapses  cancel the gravity  ") {
+        .Some(.Prompt { text }) => assert text == "cancel the gravity",
+        _ => assert false,
+    }
+}
+
+test "threads create, switch, auto-title, and sync from companion" {
+    let deck: ThreadDeck = ThreadDeck.new()
+    assert deck.active_id == 1u32 && deck.active_title() == "Main"
+
+    let tid: u32 = deck.create("")
+    assert tid == 2u32 && deck.active_id == 2u32
+    deck.push_msg(tid, .Player, "build a glass pavilion")
+    assert deck.active_title() == "build a glass pavilion"
+    assert deck.find_query("build") == .Some(2u32)
+
+    assert deck.switch_to(1u32) && deck.active_id == 1u32
+    deck.sync_list("1:Main;2:Pavilion;3:Shader Lab")
+    assert deck.items.len() == 3u64
+    deck.sync_reply("1|3|agent|Shader warm fog applied.")
+    assert deck.items[2u64].messages.len() == 1u64
+    // Duplicate sequence is ignored.
+    deck.sync_reply("1|3|agent|duplicate")
+    assert deck.items[2u64].messages.len() == 1u64
+}
+
+test "stages allocate non-overlapping sky cubes and emit clean construct ops" {
+    let deck: StageDeck = StageDeck.new()
+    let s1: Stage = deck.create(.Lab, "")
+    let s2: Stage = deck.create(.Studio, "Cinema")
+    assert s1.ox == STAGE_BASE_X && s1.oy == STAGE_BASE_Y
+    assert s2.ox == STAGE_BASE_X + STAGE_STRIDE_X
+    assert s2.ox - s1.ox >= STAGE_SIZE + 64i32
+    assert deck.find_query("cinema") == .Some(1u64)
+
+    let ops_lab: Vec<BuildOp> = stage_construct_ops(s1)
+    let ops_studio: Vec<BuildOp> = stage_construct_ops(s2)
+    assert ops_lab.len() >= 6u64 && ops_studio.len() >= 6u64
+    assert stage_clear_ops(s1).len() == 1u64
+}
+
+test "all 8 mega-structure presets compile to Echo Blueprints and enqueue with undo" {
+    let all: Vec<PresetInfo> = builder_presets()
+    assert all.len() == 8u64
+    for i in 0u64..all.len() {
+        let key: str = all[i].key
+        let .Some(bp) = preset_echo_blueprint(key) else { assert false; return }
+        assert bp.parts().len() >= 2u64
+    }
+
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let eng: BuildEngine = BuildEngine.new()
+    provide { marrow.SimHost(s) } {
+        let .Some((info, ops)) = preset_ops("citadel") else { assert false; return }
+        let total: u64 = eng.enqueue(info.title, 0i32, 1000i32, 128i32, 0i32, info.width, info.depth, 1u8, ops, true)
+        assert total > 2000u64 && eng.is_busy()
+        let ticks: u32 = 0u32
+        while eng.is_busy() && ticks < 200u32 {
+            let _: bool = eng.step_tick()
+            ticks += 1u32
+        }
+        assert !eng.is_busy() && eng.last_undo is .Some(_)
+        assert eng.undo() && eng.is_busy()
+        let _: bool = eng.step_tick()
+        assert !eng.is_busy()
+    }
+}
+
+test "declarative agent build spec parses boxes, domes, arches, roofs, and props" {
+    let spec: str = "box 0 0 0 10 0 10 stone_bricks; hollow 1 1 1 9 6 9 deepslate_bricks; dome 5 7 5 4 1 glass; arch 5 1 9 2 1 1 chiseled_deepslate; prop 5 1 5 armor_stand"
+    let ops: Vec<BuildOp> = parse_spec_ops(spec)
+    assert ops.len() == 5u64
+}
+
+test "typed prompts and thread commands reach synapsed and never the server" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_agent_active(s, true)
+    provide { marrow.SimHost(s) } {
+        type_command(s, "say hello")
+        assert !cancelled(s)
+        assert marrow.sim_take_dev_events(s).len() == 0u64
+
+        type_command(s, "synapses new Tower Build")
+        assert cancelled(s)
+        type_command(s, "synapses make the fog warmer")
+        assert cancelled(s)
+
+        let sent: Vec<marrow.SimDevEvent> = marrow.sim_take_dev_events(s)
+        assert sent.len() == 2u64
+        assert sent[0u64].tag == TAG_THREAD_NEW
+        assert sent[1u64].tag == TAG_PROMPT
+        assert std.bytes.eq(sent[1u64].payload.view_of(), "2|make the fog warmer")
+
+        marrow.sim_set_agent_active(s, false)
+        type_command(s, "synapses make the fog warmer")
+        assert cancelled(s)
+        assert last_message(s).contains("marrow.agent")
+        on_shutdown()
+    }
+}
+
+test "Echo Studio layout fits standard viewports and draws HUD dock cleanly" {
+    assert studio_bounds(427.0f32, 240.0f32) is .Some(_)
+    assert studio_bounds(640.0f32, 360.0f32) is .Some(_)
+    assert studio_bounds(120.0f32, 80.0f32) is .None
+
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        on_hud_2d()
+        type_command(s, "synapses")
+        on_hud_2d()
+        on_shutdown()
+    }
+}
+
+test "push-to-talk only records a live microphone and waits after a failure" {
+    let t: Talk = .Idle
+    assert t.step(true, marrow.MIC_CLOSED) == .Open
+    assert t.step(true, marrow.MIC_OPENING) == .Rest
+    assert t.step(false, marrow.MIC_OPENING) == .Drop
+    assert t == .Idle
+
+    assert t.step(true, marrow.MIC_CLOSED) == .Open
+    assert t.step(true, marrow.MIC_FAILED) == .Fail
+    assert t.step(true, marrow.MIC_CLOSED) == .Rest
+    assert t.step(false, marrow.MIC_CLOSED) == .Rest
+    assert t == .Idle
+
+    assert t.step(true, marrow.MIC_CLOSED) == .Open
+    assert t.step(true, marrow.MIC_LIVE) == .Start
+    assert t.step(true, marrow.MIC_LIVE) == .Send
+    assert t.step(true, marrow.MIC_FAILED) == .Finish
+    assert t.step(true, marrow.MIC_CLOSED) == .Rest
+    assert t == .Refused
+}
+
+test "held speech arrives whole and in order" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_agent_active(s, true)
+    let said: Vec<i16> = Vec.with_capacity<i16>(12000u64)
+    for i in 0u64..12000u64 { said.push((i % 2000u64).to_i16() - 1000i16) }
+
+    marrow.sim_set_key(s, TALK_KEY, true)
+    provide { marrow.SimHost(s) } {
+        for _ in 0u32..3u32 { on_client_tick() }
+        marrow.sim_mic_push_pcm(s, said.view_of()[0u64..6000u64])
+        on_client_tick()
+    }
+    marrow.sim_mic_push_pcm(s, said.view_of()[6000u64..])
+    marrow.sim_set_key(s, TALK_KEY, false)
+    provide { marrow.SimHost(s) } {
+        on_client_tick()
+        on_client_tick()
+        assert marrow.Mic.mic_state() == marrow.MIC_CLOSED
+        on_shutdown()
+    }
+
+    let events: Vec<marrow.SimDevEvent> = marrow.sim_take_dev_events(s)
+    assert events[0u64].tag == TAG_VOICE && events[0u64].payload.len() == 0u64
+    assert events[events.len() - 1u64].tag == TAG_VOICE_END
+    let at: u64 = 0u64
+    for e in 1u64..events.len() - 1u64 {
+        assert events[e].tag == TAG_VOICE
+        for b in 0u64..events[e].payload.len() / 2u64 {
+            let v: u16 = events[e].payload[b * 2u64].to_u16() | (events[e].payload[b * 2u64 + 1u64].to_u16() << 8u16)
+            assert marrow.pcm_u16_to_i16(v) == said[at]
+            at += 1u64
+        }
+    }
+    assert at == 12000u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn quiet_tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Ui, marrow.Net } { m.tick() }
+
+test "a tick with keys up and clean config allocates nothing" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let m: Synapse = Synapse.new()
+    m.cfg_dirty = false
+    provide { marrow.SimHost(s) } { quiet_tick(mut m) }
+}

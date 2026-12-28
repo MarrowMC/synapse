@@ -1,9 +1,5 @@
-/// An MCP server on stdin and stdout, so an agent that is already open can listen to the player.
-///
-/// An agent that knows MCP Events subscribes to `player.prompt` and is woken by it, so waiting costs
-/// nothing. Any other agent calls `wait_for_player`. Both answer with `reply`.
-///
-/// Looking at the game and driving it is `marrow mcp`. This only adds the player.
+/// An MCP server on stdin and stdout so any open coding agent can listen to the player,
+/// manage conversation threads, create workspace stage cubes/sets, and build mega-structures.
 namespace synapsed
 
 /// Where the agent on the other end is.
@@ -32,24 +28,47 @@ pub enum Call {
     Wait { id: str, seconds: u64 }
     /// `reply`.
     Reply { id: str, text: str }
+    /// `thread_create`.
+    ThreadCreate { id: str, title: str }
+    /// `thread_list`.
+    ThreadList { id: str }
+    /// `thread_switch`.
+    ThreadSwitch { id: str, thread_id: u32 }
+    /// `stage_create`.
+    StageCreate { id: str, preset: str, name: str }
+    /// `stage_list`.
+    StageList { id: str }
+    /// `stage_teleport`.
+    StageTeleport { id: str, stage_id: u32 }
+    /// `stage_reset`.
+    StageReset { id: str, stage_id: u32 }
+    /// `stage_clear`.
+    StageClear { id: str, stage_id: u32 }
+    /// `stage_set_env`.
+    StageSetEnv { id: str, mode: str }
+    /// `build_structure` (preset or declarative ops).
+    BuildStructure { id: str, preset: str, spec: str, stage_id: u32, rot: u8 }
+    /// `build_undo`.
+    BuildUndo { id: str }
+    /// `build_list_presets`.
+    BuildListPresets { id: str }
     /// The agent gave up on request `id`, or ended that subscription.
     GaveUp { id: str }
 }
 
-// Some agents end a tool call after 60 seconds.
 priv const WAIT_SECONDS: u64 = 50u64
 priv const MOST_WAIT_SECONDS: u64 = 3600u64
 
 /// The longest silence on a subscription.
 pub const HEARTBEAT_MS: u64 = 30_000u64
 
-// The revision MCP Events needs. Agents that ask with `initialize` instead get the older one.
 priv const REVISION: str = "2026-07-28"
 priv const EVENT: str = "player.prompt"
-priv const ABOUT: str = "\"instructions\":\"Lets a player talk to you from inside Minecraft. When the user asks you to listen to the game, subscribe to the player.prompt event if you can. Otherwise call wait_for_player, and call it again after every reply until the user tells you to stop. Do what the player asks, then answer with the reply tool.\""
-priv const SERVER: str = "{\"name\":\"synapse\",\"version\":\"0.1.0\"}"
-priv const TOOLS: str = "{\"resultType\":\"complete\",\"ttlMs\":3600000,\"cacheScope\":\"public\",\"tools\":[{\"name\":\"wait_for_player\",\"description\":\"Wait for the next thing the player types or says in the game and return it. Not needed while subscribed to player.prompt. Returns early with a note when they said nothing; call it again to keep listening.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600,\"description\":\"Longest wait, 50 by default. Ask for more only if your tool calls may run that long.\"}}}},{\"name\":\"reply\",\"description\":\"Show the player your answer in the game chat. One or two short plain sentences, no markdown.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}]}"
-priv const EVENTS: str = "{\"resultType\":\"complete\",\"events\":[{\"name\":\"${EVENT}\",\"title\":\"The player asks for something\",\"description\":\"The player typed or said a request in the running game, for the Marrow mod they are testing. Do it, then answer with the reply tool. The mod reloads live when its files are saved.\",\"delivery\":[\"push\"],\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"payloadSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"What the player asked for\"},\"cancelled_previous\":{\"type\":\"boolean\",\"description\":\"The player cancelled their last request. Stop working on it.\"}},\"required\":[\"text\",\"cancelled_previous\"]}}]}"
+priv const ABOUT: str = "\"instructions\":\"Connects you to a running Minecraft instance via Synapse. Subscribe to player.prompt (or call wait_for_player) to hear the player, reply with reply, organize work with thread_create/thread_list/thread_switch, carve clean isolated 48x32x48 sky-grid test cubes with stage_create/stage_teleport/stage_reset/stage_set_env, and construct large buildings or custom scenes with build_structure and build_undo.\""
+priv const SERVER: str = "{\"name\":\"synapse\",\"version\":\"0.2.0\"}"
+priv const TOOLS: str = "{\"resultType\":\"complete\",\"ttlMs\":3600000,\"cacheScope\":\"public\",\"tools\":[{\"name\":\"wait_for_player\",\"description\":\"Wait for the next prompt the player types or says in Minecraft.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600}}}},{\"name\":\"reply\",\"description\":\"Show your answer in Minecraft chat and the Synapse Studio thread feed. Plain short sentences, no markdown.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}},{\"name\":\"thread_create\",\"description\":\"Create a new conversation thread in Synapse Studio and switch to it.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"}}}},{\"name\":\"thread_list\",\"description\":\"List all Synapse conversation threads and the active thread.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"thread_switch\",\"description\":\"Switch the active Synapse conversation thread by numeric id.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"id\"]}},{\"name\":\"stage_create\",\"description\":\"Create a clean isolated 48x32x48 sky-grid workspace cube/set and teleport the player there. Presets: lab, grass, studio, night, arena, void.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"preset\":{\"type\":\"string\",\"enum\":[\"lab\",\"grass\",\"studio\",\"night\",\"arena\",\"void\"]},\"name\":{\"type\":\"string\"}}}},{\"name\":\"stage_list\",\"description\":\"List all workspace stage cubes and their coordinates.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"stage_teleport\",\"description\":\"Teleport the player to a workspace stage by id.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"id\"]}},{\"name\":\"stage_reset\",\"description\":\"Wipe and rebuild a workspace stage cube to its clean preset state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":0}}}},{\"name\":\"stage_clear\",\"description\":\"Clear built structures inside a workspace stage while keeping its floor and lighting.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":0}}}},{\"name\":\"stage_set_env\",\"description\":\"Set scene lighting and weather: day, night, sunset, clear, rain, thunder.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"day\",\"night\",\"sunset\",\"clear\",\"rain\",\"thunder\"]}},\"required\":[\"mode\"]}},{\"name\":\"build_structure\",\"description\":\"Build a large building or scene using the dedicated Synapse Builder engine. Pass a preset (citadel, pavilion, watchtower, bridge, dome, hall, lab, film_set) OR an ops array of architectural primitives (box, hollow, walls, cyl, dome, arch, roof, grid, pillars, stairs, prop).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"preset\":{\"type\":\"string\"},\"ops\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"stage_id\":{\"type\":\"integer\",\"minimum\":0},\"rotation\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":3}}}},{\"name\":\"build_undo\",\"description\":\"Undo the most recent structure placed by build_structure.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"build_list_presets\",\"description\":\"List all built-in mega-structure presets and custom build primitive kinds.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}"
+priv const EVENTS: str = "{\"resultType\":\"complete\",\"events\":[{\"name\":\"${EVENT}\",\"title\":\"The player asks for something\",\"description\":\"The player typed or said a request in the running game. Includes thread and active stage metadata.\",\"delivery\":[\"push\"],\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"payloadSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"thread_id\":{\"type\":\"integer\"},\"thread_title\":{\"type\":\"string\"},\"stage\":{\"type\":\"string\"},\"cancelled_previous\":{\"type\":\"boolean\"}},\"required\":[\"text\",\"thread_id\",\"thread_title\",\"stage\",\"cancelled_previous\"]}}]}"
+
 /// Reads one line of JSON-RPC.
 pub fn parse_call(line: str) -> Call {
     let bad: str = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"not a JSON-RPC message\"}}"
@@ -87,11 +106,65 @@ pub fn parse_call(line: str) -> Call {
             if text.trim() == "" { return .Answer { line: refusal(id, -32602i64, "reply needs text") } }
             return .Reply { id, text }
         }
+        if tool == "thread_create" {
+            let title: str = if args is .Some(a) { a.str_or("title", "")? } else { "" }
+            return .ThreadCreate { id, title }
+        }
+        if tool == "thread_list" { return .ThreadList { id } }
+        if tool == "thread_switch" {
+            let tid: u64 = if args is .Some(a) { a.opt_u64("id")? ?? 0u64 } else { 0u64 }
+            if tid == 0u64 { return .Answer { line: refusal(id, -32602i64, "thread_switch needs positive id") } }
+            return .ThreadSwitch { id, thread_id: tid.to_u32() }
+        }
+        if tool == "stage_create" {
+            let preset: str = if args is .Some(a) { a.str_or("preset", "lab")? } else { "lab" }
+            let name: str = if args is .Some(a) { a.str_or("name", "")? } else { "" }
+            return .StageCreate { id, preset, name }
+        }
+        if tool == "stage_list" { return .StageList { id } }
+        if tool == "stage_teleport" {
+            let sid: u64 = if args is .Some(a) { a.opt_u64("id")? ?? 0u64 } else { 0u64 }
+            if sid == 0u64 { return .Answer { line: refusal(id, -32602i64, "stage_teleport needs positive id") } }
+            return .StageTeleport { id, stage_id: sid.to_u32() }
+        }
+        if tool == "stage_reset" {
+            let sid: u64 = if args is .Some(a) { a.opt_u64("id")? ?? 0u64 } else { 0u64 }
+            return .StageReset { id, stage_id: sid.to_u32() }
+        }
+        if tool == "stage_clear" {
+            let sid: u64 = if args is .Some(a) { a.opt_u64("id")? ?? 0u64 } else { 0u64 }
+            return .StageClear { id, stage_id: sid.to_u32() }
+        }
+        if tool == "stage_set_env" {
+            let mode: str = if args is .Some(a) { a.str_or("mode", "")? } else { "" }
+            if mode.trim() == "" { return .Answer { line: refusal(id, -32602i64, "stage_set_env needs mode") } }
+            return .StageSetEnv { id, mode }
+        }
+        if tool == "build_list_presets" { return .BuildListPresets { id } }
+        if tool == "build_undo" { return .BuildUndo { id } }
+        if tool == "build_structure" {
+            let .Some(a) = args else { return .Answer { line: refusal(id, -32602i64, "build_structure needs preset or ops") } }
+            let preset: str = a.str_or("preset", "")?.trim()
+            let stage_id: u32 = (a.opt_u64("stage_id")? ?? 0u64).to_u32()
+            let rot: u8 = ((a.opt_u64("rotation")? ?? 0u64) & 3u64).to_u8()
+            if preset != "" {
+                if !is_builder_preset(preset) {
+                    return .Answer { line: refusal(id, -32602i64, "unknown preset '${preset}'. Call build_list_presets to see options.") }
+                }
+                return .BuildStructure { id, preset, spec: "", stage_id, rot }
+            }
+            let .Some(ops_cur) = a.get_field("ops")? else {
+                return .Answer { line: refusal(id, -32602i64, "build_structure requires either preset or ops") }
+            }
+            return match compile_ops_json(mut ops_cur) {
+                .Ok { value: spec } => .BuildStructure { id, preset: "", spec, stage_id, rot },
+                .Err { error } => .Answer { line: refusal(id, -32602i64, error) },
+            }
+        }
         .Answer { line: refusal(id, -32602i64, "no tool ${tool}") }
     } catch { std.json.Bad { .. } => .Answer { line: bad } }
 }
 
-// The protocol revision a request declares. Older agents declare none.
 priv fn revision(root: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
     let .Some(params) = root.get_field("params")? else { return .None }
     let .Some(meta) = params.get_field("_meta")? else { return .None }
@@ -106,16 +179,19 @@ priv fn wrong_revision(id: str, asked: str) -> str {
     b.into_str_lossy()
 }
 
-/// A message on subscription `id`: `active`, `heartbeat` or `event`. `fields` is JSON members, each
-/// followed by a comma.
+/// A message on subscription `id`: `active`, `heartbeat` or `event`.
 pub fn event_line(id: str, kind: str, fields: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/${kind}\",\"params\":{${fields}\"cursor\":null,\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":${id}}}}"
 }
 
-/// The members of a `player.prompt` event. `event_id` is never used twice.
-pub fn prompt_fields(event_id: str, at: str, text: str, cancelled: bool) -> str {
+/// The members of a `player.prompt` event.
+pub fn prompt_fields(event_id: str, at: str, text: str, thread_id: u32, thread_title: str, stage: str, cancelled: bool) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_str("\"eventId\":\"${event_id}\",\"name\":\"${EVENT}\",\"timestamp\":\"${at}\",\"data\":{\"cancelled_previous\":${cancelled},\"text\":")
+    b.push_str("\"eventId\":\"${event_id}\",\"name\":\"${EVENT}\",\"timestamp\":\"${at}\",\"data\":{\"cancelled_previous\":${cancelled},\"thread_id\":${thread_id},\"thread_title\":")
+    std.json.push_str(mut b, thread_title)
+    b.push_str(",\"stage\":")
+    std.json.push_str(mut b, stage)
+    b.push_str(",\"text\":")
     std.json.push_str(mut b, text)
     b.push_str("},")
     b.into_str_lossy()

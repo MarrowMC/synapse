@@ -1,15 +1,12 @@
-/// `synapsed`: carries prompts from the game to a coding agent and its answers back.
+/// `synapsed`: carries prompts, threads, workspace stages, and mega-builder jobs between Minecraft and your coding agent.
 namespace synapsed
 
 priv const USAGE: str = "synapsed: talk to your coding agent from inside Minecraft\n\nusage:\n  synapsed --agent <claude|codex|cursor|opencode> [options]\n  synapsed [options] -- <program> [args...]    any agent that reads a prompt on stdin\n  synapsed --mcp [options]                     MCP server on stdin and stdout, for an agent that is already open\n\noptions:\n  --game-dir <dir>   the game folder, with .marrow inside (default: .)\n  --mod-dir <dir>    the mod the agent works on (default: .)\n  --stt <program>    prints what is said in a WAV file (default: hex)\n  --dev              also run `marrow dev` on the mod and show reloads in the game\n"
 
-// The loop's pace. Everything it waits for is a person or a program that takes seconds.
 priv const PACE_MS: i64 = 200i64
-// The game fades the line above the hotbar after three seconds.
 priv const REMIND_NS: u64 = 2_000_000_000u64
-// 60 seconds of sound. More is a stuck key.
 priv const MOST_VOICE: u64 = 5_760_000u64
-priv const BUILDING: str = "§b[synapse] building"
+priv const BUILDING: str = "§b[synapses] building"
 priv const VOICE_BYTES_PER_MS: u64 = 96u64
 
 /// What to do with a prompt.
@@ -74,7 +71,6 @@ pub fn parse_options(args: Vec<str>) -> Result<Options, str> {
     .Ok(Options { game_dir, mod_dir, stt, dev, route })
 }
 
-/// The daemon between loop turns.
 priv struct Daemon {
     priv opts: Options
     priv game: Option<Game>
@@ -83,17 +79,13 @@ priv struct Daemon {
     priv dev: Option<Child>
     priv voice: std.bytes.Bytes
     priv wav_path: str
-    // Whether the agent has a conversation to go on with.
-    priv met: bool
-    // When the running job started, and when the player last heard of it.
+    priv threads: ThreadStore
+    priv stages: StageStore
     priv since: u64
     priv reminded: u64
-    // `marrow dev` has a save it has not finished with.
     priv building: bool
-    // Only used by `--mcp`: the agent, and a prompt it has not picked up.
     priv seat: Seat
     priv inbox: Option<str>
-    // Its open `player.prompt` subscription, and when it last heard from us there.
     priv stream: Option<str>
     priv beat: u64
 }
@@ -104,11 +96,42 @@ priv fn Daemon.show(d: Daemon, text: str, kind: str) needs { std.sys.Net, std.sy
         .Some(g) => g.show(text, kind),
         .None => false,
     }
-    // An answer the game cannot take is still an answer.
     if !shown && kind == "system" { std.sys.Stdio.eprintln(tidy(text, REPLY_BYTES)) }
 }
 
-// Fills a slot. Whatever was still running there is stopped, never forgotten.
+priv fn Daemon.push_cfg(d: Daemon, key: str, val: str) needs { std.sys.Net } {
+    if d.game is .Some(g) {
+        let _: bool = g.set_config(key, val)
+    }
+}
+
+priv fn Daemon.exec_game(d: Daemon, cmd: str) -> bool needs { std.sys.Net } {
+    match d.game {
+        .Some(g) => g.exec_cmd(cmd),
+        .None => false,
+    }
+}
+
+priv fn Daemon.sync_ui_status(d: Daemon, note: str) needs { std.sys.Clock, std.sys.Net } {
+    let sec: u64 = if d.job == .Idle { 0u64 } else { (std.sys.Clock.now() - d.since) / 1_000_000_000u64 }
+    let state: str = if d.building && d.job == .Idle { "building" } else {
+        match d.job {
+            .Idle => "idle",
+            .Hearing => "hearing",
+            .Working => "working",
+        }
+    }
+    d.push_cfg("synapse.status", "${state}|${sec}|${tidy(note, 96u64)}")
+}
+
+priv fn Daemon.sync_ui_threads(d: Daemon) needs { std.sys.Net } {
+    d.push_cfg("synapse.threads", d.threads.encode_list())
+}
+
+priv fn Daemon.sync_ui_stages(d: Daemon) needs { std.sys.Net } {
+    d.push_cfg("synapse.stages", d.stages.encode_list())
+}
+
 priv fn keep(mut slot: Option<Child>, move c: Child) needs { std.sys.Process } {
     if std.mem.replace<Option<Child>>(mut slot, .Some(move c)) is .Some(old) { old.stop() }
 }
@@ -120,7 +143,6 @@ priv fn Daemon.launch(mut d: Daemon, argv: Vec<str>, input: str) needs { std.sys
     }
 }
 
-// A recording is not left lying around, however the job ended.
 priv fn Daemon.forget_sound(d: Daemon) needs { std.sys.Fs, std.sys.Stdio } {
     try {
         if std.sys.Fs.exists(d.wav_path)? { std.sys.Fs.remove(d.wav_path)? }
@@ -129,6 +151,11 @@ priv fn Daemon.forget_sound(d: Daemon) needs { std.sys.Fs, std.sys.Stdio } {
 
 priv fn Daemon.handle(mut d: Daemon, ev: Event) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
     let was: Job = d.job
+    let ended_reply: str = match ev {
+        .Ended { ok: true, text } => if was == .Working { text.clone() } else { "" },
+        .Ended { ok: false, text } => "Error: ${text}",
+        _ => "",
+    }
     let step: Step = d.job.step(ev)
     if was != d.job {
         d.since = std.sys.Clock.now()
@@ -136,6 +163,11 @@ priv fn Daemon.handle(mut d: Daemon, ev: Event) needs { std.sys.Clock, std.sys.E
     }
     d.show(step.chat, "system")
     d.show(step.bar, "actionbar")
+    if ended_reply != "" {
+        let sync: str = d.threads.next_reply_sync(if was == .Working { "agent" } else { "system" }, ended_reply)
+        d.push_cfg("synapse.reply", sync)
+    }
+    d.sync_ui_status(d.threads.active_title())
     match step.act {
         .Rest => {},
         .Kill => {
@@ -153,10 +185,31 @@ priv fn Daemon.handle(mut d: Daemon, ev: Event) needs { std.sys.Clock, std.sys.E
             if !written { return d.handle(.Ended { ok: false, text: "could not write ${d.wav_path}" }) }
             d.launch(transcriber(d.opts.stt, d.wav_path), "")
         },
-        .Ask { prompt } => match d.opts.route {
-            .Mcp => d.inbox = .Some(prompt),
-            .Run { agent } => d.launch(agent.argv(d.met), brief(prompt)),
+        .Ask { prompt } => {
+            d.threads.note_prompt(prompt)
+            d.sync_ui_threads()
+            match d.opts.route {
+                .Mcp => d.inbox = .Some(prompt),
+                .Run { agent } => d.launch(agent.argv(d.threads.active_met()), brief(prompt, d.threads.active_title(), d.stages.active_name())),
+            }
         },
+    }
+}
+
+priv fn Daemon.receive_stage_op(mut d: Daemon, payload: str) needs { std.sys.Net } {
+    let parts: Vec<str> = payload.split("|")
+    if parts.len() == 0u64 { return }
+    let kind: str = parts[0u64].trim()
+    if kind == "stage_new" && parts.len() >= 4u64 {
+        let id: u32 = parse_u32_simple(parts[1u64]) ?? 0u32
+        let _: StageRec = d.stages.upsert(id, parts[2u64], parts[3u64])
+        d.sync_ui_stages()
+    } else if kind == "stage_tp" && parts.len() >= 2u64 {
+        let id: u32 = parse_u32_simple(parts[1u64]) ?? 0u32
+        if id > 0u32 { d.stages.active_id = id }
+    } else if kind == "stage_env" && parts.len() >= 2u64 {
+        let cmds: Vec<str> = stage_env_commands(parts[1u64])
+        for i in 0u64..cmds.len() { let _: bool = d.exec_game(cmds[i]) }
     }
 }
 
@@ -166,18 +219,47 @@ priv fn Daemon.receive(mut d: Daemon, s: Sent) needs { std.sys.Clock, std.sys.En
         if d.voice.len() + s.data.len() <= MOST_VOICE { d.voice.push_bytes(s.data.view_of()) }
         return
     }
-    if s.tag == TAG_PROMPT { d.handle(.Prompt { text: std.text.from_utf8_lossy(s.data.view_of()) }) }
-    if s.tag == TAG_VOICE_END { d.handle(.Spoke { ms: d.voice.len() / VOICE_BYTES_PER_MS }) }
-    if s.tag == TAG_CANCEL { d.handle(.Cancel) }
-    if s.tag == TAG_STATUS { d.handle(.Status) }
+    if s.tag == TAG_PROMPT {
+        let raw: str = std.text.from_utf8_lossy(s.data.view_of())
+        let (tid, text): (u32, str) = parse_prompt_payload(raw)
+        if tid > 0u32 {
+            if !d.threads.switch_to(tid) {
+                let _: u32 = d.threads.create(tid, "")
+            }
+        }
+        d.handle(.Prompt { text })
+        return
+    }
+    if s.tag == TAG_VOICE_END { d.handle(.Spoke { ms: d.voice.len() / VOICE_BYTES_PER_MS }); return }
+    if s.tag == TAG_CANCEL { d.handle(.Cancel); return }
+    if s.tag == TAG_STATUS { d.handle(.Status); return }
+    if s.tag == TAG_THREAD_NEW {
+        let raw: str = std.text.from_utf8_lossy(s.data.view_of())
+        let (tid, title): (u32, str) = parse_prompt_payload(raw)
+        let _: u32 = d.threads.create(tid, title)
+        d.sync_ui_threads()
+        d.sync_ui_status(d.threads.active_title())
+        return
+    }
+    if s.tag == TAG_THREAD_SWITCH {
+        let raw: str = std.text.from_utf8_lossy(s.data.view_of())
+        if parse_u32_simple(raw) is .Some(id) {
+            let _: bool = d.threads.switch_to(id)
+            d.sync_ui_status(d.threads.active_title())
+        }
+        return
+    }
+    if s.tag == TAG_STAGE_OP {
+        d.receive_stage_op(std.text.from_utf8_lossy(s.data.view_of()))
+    }
 }
 
-// Says what still runs, before the last note fades.
 priv fn Daemon.remind(mut d: Daemon) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
     let now: u64 = std.sys.Clock.now()
     if (d.job == .Idle && !d.building) || now - d.reminded < REMIND_NS { return }
     d.reminded = now
-    d.show(if d.job == .Idle { BUILDING } else if d.inbox is .Some(_) { "§7[synapse] waiting for your agent to listen" } else { busy_line(d.job, (now - d.since) / 1_000_000_000u64) }, "actionbar")
+    d.sync_ui_status(d.threads.active_title())
+    d.show(if d.job == .Idle { BUILDING } else if d.inbox is .Some(_) { "§7[synapses] waiting for your agent to listen" } else { busy_line(d.job, (now - d.since) / 1_000_000_000u64) }, "actionbar")
 }
 
 priv fn Daemon.watch_child(mut d: Daemon) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
@@ -189,23 +271,27 @@ priv fn Daemon.watch_child(mut d: Daemon) needs { std.sys.Clock, std.sys.Env, st
     let ev: Event = c.answer(exit)
     c.stop()
     if d.job == .Hearing { d.forget_sound() }
-    if d.job == .Working && ev is .Ended { ok: true, .. } { d.met = true }
+    if d.job == .Working && ev is .Ended { ok: true, .. } { d.threads.mark_met() }
     d.handle(ev)
 }
 
 priv fn Daemon.dev_note(mut d: Daemon, note: DevNote) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
     if note is .Trap { why } {
-        d.show("§c[synapse] mod trap: ${why}", "system")
+        d.show("§c[synapses] mod trap: ${why}", "system")
         return
     }
     d.building = note is .Building
     match note {
         .Building => {
             d.reminded = std.sys.Clock.now()
+            d.sync_ui_status("building")
             d.show(BUILDING, "actionbar")
         },
-        .Reloaded => d.show("§a[synapse] reloaded", "actionbar"),
-        .Broke { why } => d.show("§c[synapse] ${why}", "system"),
+        .Reloaded => {
+            d.sync_ui_status("ready")
+            d.show("§a[synapses] reloaded", "actionbar")
+        },
+        .Broke { why } => d.show("§c[synapses] ${why}", "system"),
         _ => {},
     }
 }
@@ -220,22 +306,24 @@ priv fn Daemon.watch_dev(mut d: Daemon) needs { std.sys.Clock, std.sys.Net, std.
         if dev_line(lines[i]) is .Some(note) { d.dev_note(note) }
     }
     if ended is .Some(exit) {
-        if c.answer(exit) is .Ended { text: why, .. } { d.show("§c[synapse] marrow dev stopped: ${why}", "system") }
+        if c.answer(exit) is .Ended { text: why, .. } { d.show("§c[synapses] marrow dev stopped: ${why}", "system") }
         c.stop()
         d.building = false
         return
     }
-    // A line may still be on its way.
     c.out.clear()
     c.out.push_str(lines[last])
     keep(mut d.dev, move c)
 }
 
-priv fn Daemon.meet(mut d: Daemon) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+priv fn Daemon.meet(mut d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     if d.game is .Some(_) { return }
     d.game = Game.find(d.opts.game_dir)
     if d.game is .Some(_) {
         d.voice.clear()
+        d.sync_ui_threads()
+        d.sync_ui_stages()
+        d.sync_ui_status("ready")
         std.sys.Stdio.eprintln("synapsed: connected")
     }
 }
@@ -252,7 +340,6 @@ priv fn Daemon.turn(mut d: Daemon) needs { std.sys.Clock, std.sys.Env, std.sys.F
     d.remind()
 }
 
-// `false` when the agent is gone.
 priv fn answer(line: str) -> bool needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out("${line}\n")?
@@ -276,7 +363,6 @@ priv fn Daemon.answer_call(mut d: Daemon, call: Call) -> bool needs { std.sys.Cl
             d.push(id, "active", "\"truncated\":false,\"heartbeatMs\":${HEARTBEAT_MS},")
         },
         .Wait { id, seconds } => {
-            // Going back to waiting without a reply still ends the job for the player.
             if d.seat is .Asked { d.handle(.Ended { ok: true, text: "" }) }
             d.seat = .Waiting { id: id.clone(), until: std.sys.Clock.now() + seconds * 1_000_000_000u64 }
             true
@@ -288,8 +374,104 @@ priv fn Daemon.answer_call(mut d: Daemon, call: Call) -> bool needs { std.sys.Cl
             if stopped { return answer(tool_text(id, "Not shown: the player cancelled this. Leave it. ${d.next_step()}")) }
             d.meet()
             let said: str = tidy(text, REPLY_BYTES)
-            if owed { d.handle(.Ended { ok: true, text: said }) } else { d.show("§a[synapse] §f${said}", "system") }
+            if owed {
+                d.threads.mark_met()
+                d.handle(.Ended { ok: true, text: said })
+            } else {
+                d.show("§a[synapses] §f${said}", "system")
+                let sync: str = d.threads.next_reply_sync("agent", said)
+                d.push_cfg("synapse.reply", sync)
+            }
             answer(tool_text(id, if d.game is .Some(_) { "Shown. ${d.next_step()}" } else { "Not shown: the game is not running." }))
+        },
+        .ThreadCreate { id, title } => {
+            let tid: u32 = d.threads.create(0u32, title)
+            d.meet()
+            d.sync_ui_threads()
+            d.sync_ui_status(d.threads.active_title())
+            d.show("§a[synapses] §fagent created thread #${tid}: ${d.threads.active_title()}", "system")
+            answer(tool_text(id, "Created and switched to thread #${tid}: ${d.threads.active_title()}"))
+        },
+        .ThreadList { id } => answer(tool_text(id, d.threads.describe())),
+        .ThreadSwitch { id, thread_id } => {
+            if !d.threads.switch_to(thread_id) {
+                return answer(refusal(id, -32602i64, "thread #${thread_id} does not exist"))
+            }
+            d.meet()
+            d.sync_ui_status(d.threads.active_title())
+            answer(tool_text(id, "Switched to thread #${thread_id}: ${d.threads.active_title()}"))
+        },
+        .StageCreate { id, preset, name } => {
+            let rec: StageRec = d.stages.upsert(0u32, preset, name)
+            d.meet()
+            d.sync_ui_stages()
+            let ok: bool = d.exec_game("/synapses_exec stage_new|${rec.id}|${rec.preset}|${rec.name}")
+            answer(tool_text(id, if ok {
+                "Created workspace stage #${rec.id} '${rec.name}' [${rec.preset}] at (${rec.ox}, ${rec.oy}, ${rec.oz}) and teleported the player there."
+            } else {
+                "Registered stage #${rec.id} '${rec.name}', but the game is not running."
+            }))
+        },
+        .StageList { id } => answer(tool_text(id, d.stages.describe())),
+        .StageTeleport { id, stage_id } => {
+            let .Some(idx) = d.stages.index_of(stage_id) else {
+                return answer(refusal(id, -32602i64, "stage #${stage_id} does not exist"))
+            }
+            let rec: StageRec = d.stages.items[idx]
+            d.stages.active_id = rec.id
+            d.meet()
+            let ok: bool = d.exec_game("/synapses_exec stage_tp|${rec.id}|${rec.preset}|${rec.name}")
+            answer(tool_text(id, if ok { "Teleported player to stage #${rec.id} '${rec.name}'." } else { "Game is not running." }))
+        },
+        .StageReset { id, stage_id } => {
+            let target: u32 = if stage_id == 0u32 { d.stages.active_id } else { stage_id }
+            let .Some(idx) = d.stages.index_of(target) else {
+                return answer(refusal(id, -32602i64, "no matching stage to reset"))
+            }
+            let rec: StageRec = d.stages.items[idx]
+            d.meet()
+            let ok: bool = d.exec_game("/synapses_exec stage_reset|${rec.id}|${rec.preset}|${rec.name}")
+            answer(tool_text(id, if ok { "Resetting stage #${rec.id} '${rec.name}'." } else { "Game is not running." }))
+        },
+        .StageClear { id, stage_id } => {
+            let target: u32 = if stage_id == 0u32 { d.stages.active_id } else { stage_id }
+            let .Some(idx) = d.stages.index_of(target) else {
+                return answer(refusal(id, -32602i64, "no matching stage to clear"))
+            }
+            let rec: StageRec = d.stages.items[idx]
+            d.meet()
+            let ok: bool = d.exec_game("/synapses_exec stage_clear|${rec.id}")
+            answer(tool_text(id, if ok { "Clearing structures in stage #${rec.id} '${rec.name}'." } else { "Game is not running." }))
+        },
+        .StageSetEnv { id, mode } => {
+            d.meet()
+            let cmds: Vec<str> = stage_env_commands(mode)
+            let ok: bool = true
+            for i in 0u64..cmds.len() {
+                if !d.exec_game(cmds[i]) { ok = false }
+            }
+            answer(tool_text(id, if ok { "Applied environment '${mode}'." } else { "Game is not running." }))
+        },
+        .BuildListPresets { id } => answer(tool_text(id, builder_presets_summary())),
+        .BuildUndo { id } => {
+            d.meet()
+            let ok: bool = d.exec_game("/synapses_exec build_undo")
+            answer(tool_text(id, if ok { "Undoing last structure build." } else { "Game is not running." }))
+        },
+        .BuildStructure { id, preset, spec, stage_id, rot } => {
+            let target: u32 = if stage_id == 0u32 { d.stages.active_id } else { stage_id }
+            d.meet()
+            let ok: bool = if preset != "" {
+                d.exec_game("/synapses_exec build_preset|${preset}|${target}|${rot}")
+            } else {
+                d.exec_game("/synapses_exec build_spec|${target}|${spec}")
+            }
+            answer(tool_text(id, if ok {
+                if preset != "" { "Queued mega-structure preset '${preset}' in stage #${target} (rotation ${rot.to_u32() * 90u32} deg)." }
+                else { "Queued custom declarative build in stage #${target}." }
+            } else {
+                "Game is not running."
+            }))
         },
     }
 }
@@ -303,7 +485,6 @@ priv fn Daemon.push(mut d: Daemon, id: str, kind: str, fields: str) -> bool need
     answer(event_line(id, kind, fields))
 }
 
-// Gives the agent its prompt: as an event when it subscribed, else as the answer it waits for.
 priv fn Daemon.deliver(mut d: Daemon) -> bool needs { std.sys.Clock, std.sys.Stdio } {
     let .Waiting { id, until } = d.seat else {
         let .Some(open) = d.stream else { return true }
@@ -311,21 +492,20 @@ priv fn Daemon.deliver(mut d: Daemon) -> bool needs { std.sys.Clock, std.sys.Std
         if d.inbox.take() is .Some(prompt) {
             let cancelled: bool = d.seat is .Stopped
             d.seat = .Asked
-            return d.push(to, "event", prompt_fields("${std.time.wall_ns()}", std.time.format_rfc3339(std.sys.Clock.wall()), prompt, cancelled))
+            return d.push(to, "event", prompt_fields("${std.time.wall_ns()}", std.time.format_rfc3339(std.sys.Clock.wall()), prompt, d.threads.active_id, d.threads.active_title(), d.stages.active_name(), cancelled))
         }
         return std.sys.Clock.now() - d.beat < HEARTBEAT_MS * 1_000_000u64 || d.push(to, "heartbeat", "")
     }
     let to: str = id.clone()
     if d.inbox.take() is .Some(prompt) {
         d.seat = .Asked
-        return answer(tool_text(to, "${brief(prompt)}\nAnswer with the reply tool, then call wait_for_player again."))
+        return answer(tool_text(to, "${brief(prompt, d.threads.active_title(), d.stages.active_name())}\nAnswer with the reply tool, then call wait_for_player again."))
     }
     if std.sys.Clock.now() < until { return true }
     d.seat = .Free
     answer(tool_text(to, if d.game is .Some(_) { "The player has not said anything yet. Call wait_for_player again to keep listening." } else { "The game is not running. Call wait_for_player again to wait for it." }))
 }
 
-// Runs until the agent closes its end.
 priv fn Daemon.serve(mut d: Daemon) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let calls: std.sync.Channel<str> = std.sync.Channel.unbounded<str>()
     defer { std.sync.Channel.release(move calls) }
@@ -377,7 +557,8 @@ priv fn run() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
     let wav_path: str = std.path.join(std.sys.temp_dir(), "synapse-${std.sys.Process.pid()}.wav")
     let d: Daemon = Daemon {
         opts: move opts, game: .None, job: .Idle, child: .None, dev: move dev,
-        voice: std.bytes.Bytes.new(), wav_path, met: false,
+        voice: std.bytes.Bytes.new(), wav_path,
+        threads: ThreadStore.new(), stages: StageStore.new(),
         since: 0u64, reminded: 0u64, building: false, seat: .Away, inbox: .None,
         stream: .None, beat: 0u64,
     }

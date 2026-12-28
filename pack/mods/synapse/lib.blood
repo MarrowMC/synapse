@@ -1,0 +1,735 @@
+/// Synapse 2.0: in-game coding-agent studio, workspace stages, and mega-builder for Marrow.
+///
+/// Player commands (`/synapses`, plus `/synapse` and `/syn` aliases), Echo Studio UI,
+/// push-to-talk voice, multi-thread management, sky-grid workspace cubes, and a
+/// dedicated tick-paced mega-structure builder all work seamlessly together.
+namespace synapse
+
+/// Held to talk (push-to-talk).
+pub const TALK_KEY: u32 = marrow.KEY_R
+/// Pressed to toggle Synapse Studio.
+pub const STUDIO_KEY: u32 = marrow.KEY_J
+/// Samples moved per microphone read. A tick brings 2400.
+pub const CHUNK: u64 = 4800u64
+
+priv const USAGE: str = "§7[synapses] §f/synapses§7 (open UI), §f/synapses <prompt>§7, §fnew [title]§7, §fthread <id>§7, §fstage new|tp|reset|clear§7, §fbuild <preset|undo>§7, §fstatus§7, §fcancel§7, §f[J]§7 UI, hold §f[R]§7 talk"
+priv const NO_AGENT: str = "§c[synapses] start the game with -Dmarrow.agent=true to talk to synapsed"
+priv const NO_MIC: str = "§c[synapses] the microphone could not be opened"
+
+// Separate state domains for client and server inside one `.Both` mod.
+priv const DOMAIN_CLIENT: u32 = 1u32
+priv const DOMAIN_SERVER: u32 = 2u32
+
+/// Where push-to-talk is.
+@derive(Copy, Eq)
+pub enum Talk {
+    /// Key up, microphone closed.
+    Idle,
+    /// Key down, waiting for the device.
+    Opening,
+    /// Recording.
+    Live,
+    /// The microphone failed. Waits for the key to come up before trying again.
+    Refused,
+}
+
+/// What one tick of push-to-talk has to do.
+@derive(Copy, Eq)
+pub enum TalkDo {
+    /// Nothing.
+    Rest,
+    /// Open the microphone.
+    Open,
+    /// Start a recording.
+    Start,
+    /// Send what was heard since the last tick.
+    Send,
+    /// Send the rest and close the microphone.
+    Finish,
+    /// Close the microphone without a recording.
+    Drop,
+    /// Close it and tell the player it failed.
+    Fail,
+}
+
+/// Moves push-to-talk one tick. `mic` is `Mic.mic_state`.
+@budget(max_heap_allocs: 0)
+pub fn Talk.step(mut t: Talk, held: bool, mic: u32) -> TalkDo {
+    let (next, act): (Talk, TalkDo) = match t {
+        .Idle => if held { (.Opening, .Open) } else { (.Idle, .Rest) },
+        .Opening => if !held { (.Idle, .Drop) }
+            else if mic == marrow.MIC_LIVE { (.Live, .Start) }
+            else if mic == marrow.MIC_FAILED { (.Refused, .Fail) }
+            else { (.Opening, .Rest) },
+        .Live => if held && mic == marrow.MIC_LIVE { (.Live, .Send) } else { (if held { .Refused } else { .Idle }, .Finish) },
+        .Refused => (if held { .Refused } else { .Idle }, .Rest),
+    }
+    t = next
+    act
+}
+
+/// Everything the client half keeps between ticks and frames.
+pub struct Synapse {
+    /// Push-to-talk state machine.
+    pub talk: Talk
+    /// Multi-thread conversation deck.
+    pub threads: ThreadDeck
+    /// Client-mirrored workspace stages.
+    pub stages: StageDeck
+    /// Echo Studio UI and HUD dock.
+    pub ui: StudioUi
+    /// Deferred flag to pull fresh `POST /config` updates from `synapsed`.
+    pub cfg_dirty: bool
+    priv pcm: [i16; 4800]
+    priv raw: [u8; 9600]
+    priv rx_buf: [u8; 1024]
+}
+
+/// Client state at rest.
+pub fn Synapse.new() -> Synapse {
+    Synapse {
+        talk: .Idle,
+        threads: ThreadDeck.new(),
+        stages: StageDeck.new(),
+        ui: StudioUi.new(),
+        cfg_dirty: true,
+        pcm: [0i16; 4800],
+        raw: [0u8; 9600],
+        rx_buf: [0u8; 1024],
+    }
+}
+
+/// Server-side state for workspace stages and the dedicated mega-structure builder.
+pub struct ServerState {
+    /// Authoritative workspace stages.
+    pub stages: StageDeck
+    /// Chunked mega-structure builder engine.
+    pub builder: BuildEngine
+    /// Player ID that initiated the active build (for progress notifications).
+    pub notify_player: u32
+    /// Tick counter used to throttle progress sync packets.
+    pub tick_count: u64
+    priv rx_buf: [u8; 4096]
+}
+
+/// Server state at rest.
+pub fn ServerState.new() -> ServerState {
+    ServerState {
+        stages: StageDeck.new(),
+        builder: BuildEngine.new(),
+        notify_player: marrow.LOCAL_PLAYER_ID,
+        tick_count: 0u64,
+        rx_buf: [0u8; 4096],
+    }
+}
+
+priv fn chat(text: str) needs { marrow.Ui } {
+    let _: bool = marrow.Ui.add_client_message(text, marrow.CLIENT_MSG_SYSTEM)
+}
+
+priv fn bar(text: str) needs { marrow.Ui } {
+    let _: bool = marrow.Ui.add_client_message(text, marrow.CLIENT_MSG_ACTIONBAR)
+}
+
+priv fn emit_agent(tag: u32, payload: str, quiet: bool) -> bool needs { marrow.Core, marrow.Ui } {
+    if marrow.Core.dev_emit(tag, payload) {
+        if !quiet { bar("§7[synapses] waiting for synapsed") }
+        true
+    } else {
+        if !quiet { chat(NO_AGENT) }
+        false
+    }
+}
+
+priv fn send_server_op(op: str) -> bool needs { marrow.Net } {
+    marrow.Net.send_server(NET_C2S_OP, op)
+}
+
+priv fn with_client_state(run: (mut Synapse) -> ()) from { run } needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get_domain(DOMAIN_CLIENT)
+    if h == 0u64 {
+        let fresh: Synapse = Synapse.new()
+        let .Ok(nh) = std.hot.try_box_new_shared<Synapse>(move fresh) else { return }
+        if !marrow.Core.state_handle_set_domain(DOMAIN_CLIENT, nh) {
+            let _ = std.hot.try_box_drop<Synapse>(nh)
+            return
+        }
+        h = nh
+    }
+    match std.hot.try_box_claim<Synapse>(h) {
+        .Claimed { value } => {
+            run(mut value)
+            let _ = std.hot.try_box_put<Synapse>(h, move value)
+        },
+        .Invalid => { let _ = marrow.Core.state_handle_set_domain(DOMAIN_CLIENT, 0u64) },
+        .Busy => (),
+    }
+}
+
+priv fn with_server_state(run: (mut ServerState) -> ()) from { run } needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get_domain(DOMAIN_SERVER)
+    if h == 0u64 {
+        let fresh: ServerState = ServerState.new()
+        let .Ok(nh) = std.hot.try_box_new_shared<ServerState>(move fresh) else { return }
+        if !marrow.Core.state_handle_set_domain(DOMAIN_SERVER, nh) {
+            let _ = std.hot.try_box_drop<ServerState>(nh)
+            return
+        }
+        h = nh
+    }
+    match std.hot.try_box_claim<ServerState>(h) {
+        .Claimed { value } => {
+            run(mut value)
+            let _ = std.hot.try_box_put<ServerState>(h, move value)
+        },
+        .Invalid => { let _ = marrow.Core.state_handle_set_domain(DOMAIN_SERVER, 0u64) },
+        .Busy => (),
+    }
+}
+
+priv fn owns_studio(ui: StudioUi) -> bool needs { marrow.Ui } {
+    ui.owns_screen && marrow.Ui.gui_screen_id() == STUDIO_SCREEN_ID.to_u32() && marrow.Ui.menu_info().is_none()
+}
+
+priv fn sync_studio_screen(mut ui: StudioUi) needs { marrow.Ui } {
+    if ui.open {
+        if !ui.owns_screen {
+            ui.owns_screen = marrow.Ui.open_local_screen(STUDIO_SCREEN_ID)
+            if !ui.owns_screen { ui.open = false }
+        }
+    } else if ui.owns_screen {
+        let still: bool = owns_studio(ui)
+        if still { marrow.Ui.set_focus(0u64) }
+        ui.owns_screen = still && !marrow.Ui.close_local_screen()
+    }
+}
+
+priv fn Synapse.pull_config(mut m: Synapse) needs { marrow.Core } {
+    if !m.cfg_dirty { return }
+    m.cfg_dirty = false
+    let st: str = marrow.Core.cfg_get_str("synapse.status", "")
+    if st != "" { m.ui.sync_status(st) }
+    let th: str = marrow.Core.cfg_get_str("synapse.threads", "")
+    if th != "" { m.threads.sync_list(th) }
+    let rep: str = marrow.Core.cfg_get_str("synapse.reply", "")
+    if rep != "" { m.threads.sync_reply(rep) }
+    let stg: str = marrow.Core.cfg_get_str("synapse.stages", "")
+    if stg != "" { m.stages.sync_list(stg) }
+    let bld: str = marrow.Core.cfg_get_str("synapse.build", "")
+    if bld != "" { m.ui.sync_build(bld) }
+}
+
+priv fn Synapse.pump(mut m: Synapse) -> bool needs { marrow.Core, marrow.Mic } {
+    let n: u64 = marrow.Mic.mic_read(mut m.pcm).to_u64()
+    if n == 0u64 { return false }
+    for i in 0u64..n {
+        let v: u16 = marrow.pcm_i16_to_u16(m.pcm[i])
+        m.raw[i * 2u64] = (v & 0xFFu16).to_u8()
+        m.raw[i * 2u64 + 1u64] = (v >> 8u16).to_u8()
+    }
+    let _: bool = marrow.Core.dev_emit(TAG_VOICE, m.raw[0u64..n * 2u64])
+    n == CHUNK
+}
+
+priv fn Synapse.send_prompt(mut m: Synapse, text: str) needs { marrow.Core, marrow.Ui } {
+    let tid: u32 = m.threads.active_id
+    m.threads.push_msg(tid, .Player, text.clone())
+    if emit_agent(TAG_PROMPT, "${tid}|${text}", false) {
+        m.ui.status = .Working
+        m.ui.elapsed_s = 0u32
+    }
+}
+
+priv fn Synapse.create_thread(mut m: Synapse, title: str) needs { marrow.Core, marrow.Ui } {
+    let tid: u32 = m.threads.create(title)
+    let label: str = m.threads.active_title()
+    let _: bool = emit_agent(TAG_THREAD_NEW, "${tid}|${label}", true)
+    chat("§a[synapses] §fcreated thread #${tid}: ${label}")
+}
+
+priv fn Synapse.switch_thread(mut m: Synapse, id: u32) needs { marrow.Core, marrow.Ui } {
+    if !m.threads.switch_to(id) {
+        chat("§c[synapses] thread #${id} not found")
+        return
+    }
+    let label: str = m.threads.active_title()
+    let _: bool = emit_agent(TAG_THREAD_SWITCH, "${id}", true)
+    chat("§a[synapses] §fswitched to thread #${id}: ${label}")
+}
+
+priv fn Synapse.stage_new(mut m: Synapse, preset: StagePreset, name: str) needs { marrow.Core, marrow.Net, marrow.Ui } {
+    let st: Stage = m.stages.create(preset, name)
+    let op: str = "stage_new|${st.id}|${st.preset.key()}|${st.name}"
+    let _: bool = send_server_op(op)
+    let _: bool = emit_agent(TAG_STAGE_OP, op, true)
+    m.threads.push_msg(m.threads.active_id, .System, "Created ${st.name} at (${st.ox}, ${st.oy}, ${st.oz})")
+    chat("§a[synapses] §fbuilding workspace §b${st.name}§f at (${st.ox}, ${st.oy}, ${st.oz})")
+}
+
+priv fn Synapse.stage_tp(mut m: Synapse, id: u32) needs { marrow.Core, marrow.Net, marrow.Ui } {
+    let .Some(idx) = m.stages.index_of(id) else {
+        chat("§c[synapses] stage #${id} not found")
+        return
+    }
+    m.stages.active_id = id
+    let st: Stage = m.stages.items[idx]
+    let op: str = "stage_tp|${st.id}|${st.preset.key()}|${st.name}"
+    let _: bool = send_server_op(op)
+    let _: bool = emit_agent(TAG_STAGE_OP, op, true)
+    chat("§a[synapses] §fteleporting to §b${st.name}§f (${st.ox}, ${st.oy}, ${st.oz})")
+}
+
+priv fn Synapse.stage_reset(mut m: Synapse, id: u32) needs { marrow.Core, marrow.Net, marrow.Ui } {
+    let .Some(idx) = m.stages.index_of(id) else {
+        chat("§c[synapses] stage #${id} not found")
+        return
+    }
+    let st: Stage = m.stages.items[idx]
+    let op: str = "stage_reset|${st.id}|${st.preset.key()}|${st.name}"
+    let _: bool = send_server_op(op)
+    let _: bool = emit_agent(TAG_STAGE_OP, op, true)
+    chat("§a[synapses] §fresetting §b${st.name}")
+}
+
+priv fn Synapse.stage_clear(mut m: Synapse, id: u32) needs { marrow.Core, marrow.Net, marrow.Ui } {
+    let .Some(idx) = m.stages.index_of(id) else {
+        chat("§c[synapses] stage #${id} not found")
+        return
+    }
+    let st: Stage = m.stages.items[idx]
+    let op: str = "stage_clear|${st.id}|${st.preset.key()}|${st.name}"
+    let _: bool = send_server_op(op)
+    let _: bool = emit_agent(TAG_STAGE_OP, op, true)
+    chat("§a[synapses] §fclearing structures in §b${st.name}")
+}
+
+priv fn Synapse.build_preset(mut m: Synapse, key: str, rot: u8) needs { marrow.Core, marrow.Net, marrow.Ui } {
+    let .Some(info) = find_preset_info(key) else {
+        chat("§c[synapses] unknown preset '${key}'. Try: citadel, pavilion, watchtower, bridge, dome, hall, lab, film_set")
+        return
+    }
+    let sid: u32 = m.stages.active_id
+    let op: str = "build_preset|${info.key}|${sid}|${rot}"
+    let _: bool = send_server_op(op)
+    let _: bool = emit_agent(TAG_BUILD_OP, op, true)
+    m.ui.build_name = info.title.clone()
+    m.ui.build_placed = 0u64
+    m.ui.build_total = info.est_blocks
+    m.threads.push_msg(m.threads.active_id, .System, "Building ${info.title} (~${info.est_blocks} blocks)")
+    chat("§a[synapses] §fbuilding §e${info.title}§f (~${info.est_blocks} blocks)")
+}
+
+priv fn Synapse.build_spec(mut m: Synapse, spec: str) needs { marrow.Core, marrow.Net, marrow.Ui } {
+    let sid: u32 = m.stages.active_id
+    let op: str = "build_spec|${sid}|${spec}"
+    let _: bool = send_server_op(op)
+    let _: bool = emit_agent(TAG_BUILD_OP, op, true)
+    chat("§a[synapses] §fqueued custom build spec")
+}
+
+priv fn Synapse.build_undo(mut m: Synapse) needs { marrow.Core, marrow.Net, marrow.Ui } {
+    let _: bool = send_server_op("build_undo")
+    let _: bool = emit_agent(TAG_BUILD_OP, "build_undo", true)
+    chat("§a[synapses] §fundoing last build")
+}
+
+priv fn Synapse.drain_s2c(mut m: Synapse) needs { marrow.Net, marrow.Ui } {
+    while marrow.Net.recv(NET_S2C_SYNC, mut m.rx_buf) is .Some((_, len)) {
+        let n: u64 = std.num.min(len.to_u64(), m.rx_buf.len())
+        let msg: str = std.text.from_utf8_lossy(m.rx_buf[0u64..n])
+        if msg.starts_with("build|") {
+            m.ui.sync_build(msg[6u64..].clone())
+        } else if msg.starts_with("stages|") {
+            m.stages.sync_list(msg[7u64..].clone())
+        } else if msg.starts_with("done|") {
+            let label: str = msg[5u64..].clone()
+            m.ui.build_placed = m.ui.build_total
+            bar("§a[synapses] built ${label}")
+        }
+    }
+}
+
+/// Runs one tick of push-to-talk, Studio hotkey check, config sync, and server sync.
+pub fn Synapse.tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Ui, marrow.Net } {
+    let down: bool = marrow.Input.key_down(TALK_KEY)
+    let open_hit: bool = marrow.Input.key_just_pressed(STUDIO_KEY)
+    // Fast zero-allocation path when idle and nothing changed.
+    if !down && m.talk == .Idle && !open_hit && !m.cfg_dirty && !m.ui.open && !m.ui.owns_screen {
+        if marrow.Net.recv(NET_S2C_SYNC, mut m.rx_buf) is .Some((_, len)) {
+            let n: u64 = std.num.min(len.to_u64(), m.rx_buf.len())
+            let msg: str = std.text.from_utf8_lossy(m.rx_buf[0u64..n])
+            if msg.starts_with("build|") { m.ui.sync_build(msg[6u64..].clone()) }
+            else if msg.starts_with("stages|") { m.stages.sync_list(msg[7u64..].clone()) }
+            else if msg.starts_with("done|") {
+                m.ui.build_placed = m.ui.build_total
+                m.ui.build_name = ""
+                bar("§a[synapses] built ${msg[5u64..]}")
+            }
+        }
+        return
+    }
+    m.pull_config()
+    m.drain_s2c()
+
+    if open_hit && !m.ui.open && !marrow.Ui.gui_screen_open() {
+        m.ui.open = true
+        sync_studio_screen(mut m.ui)
+        return
+    }
+    if m.ui.open && !owns_studio(m.ui) {
+        m.ui.open = false
+        sync_studio_screen(mut m.ui)
+    }
+
+    if !down && m.talk == .Idle { return }
+    let held: bool = down && (m.talk != .Idle || !marrow.Ui.gui_screen_open())
+    match m.talk.step(held, marrow.Mic.mic_state()) {
+        .Rest => {},
+        .Open => if !marrow.Mic.mic_open("") {
+            m.talk = .Refused
+            chat(NO_MIC)
+        },
+        .Start => if marrow.Core.dev_emit(TAG_VOICE, "") {
+            m.ui.status = .Listening
+            bar("§b[synapses] listening")
+        } else {
+            marrow.Mic.mic_close()
+            m.talk = .Refused
+            chat(NO_AGENT)
+        },
+        .Send => while m.pump() {},
+        .Finish => {
+            while m.pump() {}
+            marrow.Mic.mic_close()
+            m.ui.status = .Hearing
+            let _: bool = emit_agent(TAG_VOICE_END, "", false)
+        },
+        .Drop => marrow.Mic.mic_close(),
+        .Fail => {
+            marrow.Mic.mic_close()
+            chat(NO_MIC)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server-side workspace stage and mega-builder execution
+// ---------------------------------------------------------------------------
+
+priv fn encode_stages_sync(stages: StageDeck) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("stages|")
+    for i in 0u64..stages.items.len() {
+        if i > 0u64 { b.push_byte(';') }
+        let s: Stage = stages.items[i]
+        b.push_str("${s.id}:${s.name}:${s.preset.key()}")
+    }
+    b.into_str_lossy()
+}
+
+priv fn ensure_server_stage(mut st: ServerState, id: u32, preset_key: str, name: str) -> Stage {
+    if st.stages.index_of(id) is .Some(idx) {
+        let s: Stage = st.stages.items[idx]
+        return Stage { id: s.id, name: s.name.clone(), preset: s.preset, dim: s.dim, ox: s.ox, oy: s.oy, oz: s.oz }
+    }
+    let preset: StagePreset = StagePreset.from_name(preset_key)
+    let (ox, oy, oz): (i32, i32, i32) = stage_origin(if id == 0u32 { st.stages.next_id } else { id })
+    let real_id: u32 = if id == 0u32 {
+        let nid: u32 = st.stages.next_id
+        st.stages.next_id += 1u32
+        nid
+    } else {
+        if id >= st.stages.next_id { st.stages.next_id = id + 1u32 }
+        id
+    }
+    let label: str = if name.trim() == "" { "${preset.label()} #${real_id}" } else { name.trim() }
+    let created: Stage = Stage { id: real_id, name: label, preset, dim: 0i32, ox, oy, oz }
+    st.stages.items.push(Stage { id: created.id, name: created.name.clone(), preset: created.preset, dim: created.dim, ox: created.ox, oy: created.oy, oz: created.oz })
+    st.stages.active_id = real_id
+    created
+}
+
+priv fn ServerState.exec_op(mut st: ServerState, sender_id: u32, raw: str) needs { marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
+    let parts: Vec<str> = raw.split("|")
+    if parts.len() == 0u64 { return }
+    let kind: str = parts[0u64].trim()
+    st.notify_player = sender_id
+
+    if kind == "stage_new" && parts.len() >= 4u64 {
+        let id: u32 = parse_u32_ascii(parts[1u64]) ?? 0u32
+        let stage: Stage = ensure_server_stage(mut st, id, parts[2u64], parts[3u64])
+        let ops: Vec<BuildOp> = stage_construct_ops(stage)
+        let _: u64 = st.builder.enqueue(stage.name.clone(), stage.dim, stage.ox, stage.oy, stage.oz, STAGE_SIZE, STAGE_SIZE, 0u8, ops, false)
+        let (pos, yaw, pitch): (marrow.Vec3d, f32, f32) = stage.spawn_pose()
+        let _: bool = marrow.WorldWrite.player_teleport(sender_id, stage.dim, pos, yaw, pitch)
+        let _: bool = marrow.Net.send_player(sender_id, NET_S2C_SYNC, encode_stages_sync(st.stages))
+        return
+    }
+    if kind == "stage_tp" && parts.len() >= 2u64 {
+        let id: u32 = parse_u32_ascii(parts[1u64]) ?? st.stages.active_id
+        let stage: Stage = ensure_server_stage(mut st, id, if parts.len() >= 3u64 { parts[2u64] } else { "lab" }, if parts.len() >= 4u64 { parts[3u64] } else { "" })
+        st.stages.active_id = stage.id
+        let (pos, yaw, pitch): (marrow.Vec3d, f32, f32) = stage.spawn_pose()
+        let _: bool = marrow.WorldWrite.player_teleport(sender_id, stage.dim, pos, yaw, pitch)
+        return
+    }
+    if kind == "stage_reset" && parts.len() >= 2u64 {
+        let id: u32 = parse_u32_ascii(parts[1u64]) ?? st.stages.active_id
+        let stage: Stage = ensure_server_stage(mut st, id, if parts.len() >= 3u64 { parts[2u64] } else { "lab" }, if parts.len() >= 4u64 { parts[3u64] } else { "" })
+        let ops: Vec<BuildOp> = stage_construct_ops(stage)
+        let _: u64 = st.builder.enqueue("Reset ${stage.name}", stage.dim, stage.ox, stage.oy, stage.oz, STAGE_SIZE, STAGE_SIZE, 0u8, ops, false)
+        return
+    }
+    if kind == "stage_clear" && parts.len() >= 2u64 {
+        let id: u32 = parse_u32_ascii(parts[1u64]) ?? st.stages.active_id
+        let .Some(idx) = st.stages.index_of(id) else { return }
+        let stage: Stage = st.stages.items[idx]
+        let ops: Vec<BuildOp> = stage_clear_ops(stage)
+        let _: u64 = st.builder.enqueue("Clear ${stage.name}", stage.dim, stage.ox, stage.oy, stage.oz, STAGE_SIZE, STAGE_SIZE, 0u8, ops, false)
+        return
+    }
+    if kind == "build_preset" && parts.len() >= 4u64 {
+        let .Some((info, ops)) = preset_ops(parts[1u64]) else { return }
+        let stage_id: u32 = parse_u32_ascii(parts[2u64]) ?? st.stages.active_id
+        let rot: u8 = (parse_u32_ascii(parts[3u64]) ?? 0u32).to_u8() & 3u8
+        let (dim, ax, ay, az): (i32, i32, i32, i32) = if st.stages.index_of(stage_id) is .Some(idx) {
+            let s: Stage = st.stages.items[idx]
+            let (bx, by, bz): (i32, i32, i32) = s.build_anchor(info.width, info.depth)
+            (s.dim, bx, by, bz)
+        } else {
+            let pos: marrow.Vec3d = marrow.WorldRead.player_pos(sender_id)
+            let pdim: i32 = marrow.WorldRead.player_dim(sender_id)
+            (pdim, pos.x.to_i32() - info.width / 2i32, pos.y.to_i32(), pos.z.to_i32() - info.depth - 4i32)
+        }
+        let _: u64 = st.builder.enqueue(info.title, dim, ax, ay, az, info.width, info.depth, rot, ops, true)
+        return
+    }
+    if kind == "build_spec" && parts.len() >= 3u64 {
+        let stage_id: u32 = parse_u32_ascii(parts[1u64]) ?? st.stages.active_id
+        let spec_str: str = parts[2u64].clone()
+        let ops: Vec<BuildOp> = parse_spec_ops(spec_str)
+        if ops.is_empty() { return }
+        let (dim, ax, ay, az): (i32, i32, i32, i32) = if st.stages.index_of(stage_id) is .Some(idx) {
+            let s: Stage = st.stages.items[idx]
+            (s.dim, s.ox + 4i32, s.oy, s.oz + 4i32)
+        } else {
+            let pos: marrow.Vec3d = marrow.WorldRead.player_pos(sender_id)
+            let pdim: i32 = marrow.WorldRead.player_dim(sender_id)
+            (pdim, pos.x.to_i32() - 8i32, pos.y.to_i32(), pos.z.to_i32() - 20i32)
+        }
+        let _: u64 = st.builder.enqueue("Custom Build", dim, ax, ay, az, 40i32, 40i32, 0u8, ops, true)
+        return
+    }
+    if kind == "build_undo" {
+        let _: bool = st.builder.undo()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Marrow Hooks
+// ---------------------------------------------------------------------------
+
+/// Intercepts `/synapses` (and kept aliases `/synapse`, `/syn`) on the client.
+pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.Net } {
+    let .Some(cmd) = parse_command(marrow.Core.command_text()) else { return }
+    marrow.Core.cancel_event()
+    with_client_state(|mut m: Synapse| {
+        m.pull_config()
+        match cmd {
+            .OpenStudio => {
+                m.ui.open = true
+                sync_studio_screen(mut m.ui)
+            },
+            .Usage => chat(USAGE),
+            .ToggleHud => {
+                m.ui.hud_visible = !m.ui.hud_visible
+                bar(if m.ui.hud_visible { "§a[synapses] HUD shown" } else { "§7[synapses] HUD hidden" })
+            },
+            .Status => {
+                let st_name: str = match m.stages.active() { .Some(s) => s.name, .None => "overworld" }
+                chat("§a[synapses] §fthread #${m.threads.active_id} (${m.threads.active_title()}) | stage: ${st_name} | ${status_label(m.ui.status, m.ui.elapsed_s)}")
+                let _: bool = emit_agent(TAG_STATUS, "", true)
+            },
+            .Cancel => {
+                m.ui.status = .Idle
+                let _: bool = emit_agent(TAG_CANCEL, "", false)
+            },
+            .Prompt { text } => m.send_prompt(text),
+            .ThreadNew { title } => m.create_thread(title),
+            .ThreadList => {
+                chat("§a[synapses] §fthreads (${m.threads.items.len()}):")
+                for i in 0u64..m.threads.items.len() {
+                    let th: Thread = m.threads.items[i]
+                    let mark: str = if th.id == m.threads.active_id { "§a* " } else { "§7  " }
+                    chat("${mark}#${th.id} §f${th.title} §7(${th.messages.len()} msgs)")
+                }
+            },
+            .ThreadSwitch { query } => match m.threads.find_query(query) {
+                .Some(id) => m.switch_thread(id),
+                .None => chat("§c[synapses] no thread matching '${query}'"),
+            },
+            .StageList => {
+                if m.stages.items.len() == 0u64 {
+                    chat("§7[synapses] no workspace stages yet. Run §f/synapses stage new lab")
+                } else {
+                    chat("§a[synapses] §fworkspace stages (${m.stages.items.len()}):")
+                    for i in 0u64..m.stages.items.len() {
+                        let s: Stage = m.stages.items[i]
+                        let mark: str = if s.id == m.stages.active_id { "§a* " } else { "§7  " }
+                        chat("${mark}#${s.id} §f${s.name} §7[${s.preset.key()}] (${s.ox}, ${s.oy}, ${s.oz})")
+                    }
+                }
+            },
+            .StageNew { preset, name } => m.stage_new(StagePreset.from_name(preset), name),
+            .StageTeleport { query } => match m.stages.find_query(query) {
+                .Some(idx) => m.stage_tp(m.stages.items[idx].id),
+                .None => chat("§c[synapses] no stage matching '${query}'. Create one with /synapses stage new lab"),
+            },
+            .StageReset { query } => match m.stages.find_query(query) {
+                .Some(idx) => m.stage_reset(m.stages.items[idx].id),
+                .None => chat("§c[synapses] no active stage to reset"),
+            },
+            .StageClear { query } => match m.stages.find_query(query) {
+                .Some(idx) => m.stage_clear(m.stages.items[idx].id),
+                .None => chat("§c[synapses] no active stage to clear"),
+            },
+            .StageEnv { mode } => {
+                let _: bool = emit_agent(TAG_STAGE_OP, "stage_env|${mode}", true)
+                chat("§a[synapses] §frequested environment: §b${mode}")
+            },
+            .BuildList => {
+                let all: Vec<PresetInfo> = builder_presets()
+                chat("§a[synapses] §fbuilder presets (${all.len()}):")
+                for i in 0u64..all.len() {
+                    let p: PresetInfo = all[i]
+                    chat("§7  §e${p.key} §f(${p.width}x${p.height}x${p.depth}) §7- ${p.summary}")
+                }
+            },
+            .BuildUndo => m.build_undo(),
+            .BuildPreset { preset, rot } => m.build_preset(preset, rot),
+            .BuildSpec { spec } => m.build_spec(spec),
+        }
+    })
+}
+
+/// Push-to-talk, Studio hotkey (`J`), and state sync.
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Ui, marrow.Net } {
+    with_client_state(|mut m: Synapse| { m.tick() })
+}
+
+/// Intercepts Escape to cleanly dismiss Synapse Studio.
+pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui } {
+    with_client_state(|mut m: Synapse| {
+        if !m.ui.open { return }
+        if !owns_studio(m.ui) {
+            m.ui.open = false
+            sync_studio_screen(mut m.ui)
+            return
+        }
+        if marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
+            marrow.Core.cancel_event()
+            m.ui.open = false
+            sync_studio_screen(mut m.ui)
+        }
+    })
+}
+
+/// Renders either the interactive Synapse Studio overlay or the live Echo HUD Dock.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Net } {
+    with_client_state(|mut m: Synapse| {
+        m.pull_config()
+        if m.ui.open {
+            if !owns_studio(m.ui) {
+                m.ui.open = false
+                sync_studio_screen(mut m.ui)
+                return
+            }
+            match m.ui.draw_studio(m.threads, m.stages) {
+                .None => {},
+                .Close => {
+                    m.ui.open = false
+                    sync_studio_screen(mut m.ui)
+                },
+                .ToggleHud => { m.ui.hud_visible = !m.ui.hud_visible },
+                .SendPrompt { text } => m.send_prompt(text),
+                .CancelJob => {
+                    m.ui.status = .Idle
+                    let _: bool = emit_agent(TAG_CANCEL, "", false)
+                },
+                .NewThread { title } => m.create_thread(title),
+                .SwitchThread { id } => m.switch_thread(id),
+                .NewStage { preset } => {
+                    m.stage_new(preset, "")
+                    m.ui.open = false
+                    sync_studio_screen(mut m.ui)
+                },
+                .TeleportStage { id } => {
+                    m.stage_tp(id)
+                    m.ui.open = false
+                    sync_studio_screen(mut m.ui)
+                },
+                .ResetStage { id } => m.stage_reset(id),
+                .ClearStage { id } => m.stage_clear(id),
+                .BuildPreset { key, rot } => {
+                    m.build_preset(key, rot)
+                    m.ui.open = false
+                    sync_studio_screen(mut m.ui)
+                },
+                .BuildUndo => m.build_undo(),
+            }
+        } else if !marrow.Ui.gui_screen_open() {
+            m.ui.draw_hud_dock(m.threads, m.stages)
+        }
+    })
+}
+
+/// Marks companion state dirty whenever `synapsed` pushes updates via `POST /config`.
+pub fn on_config_reload() needs { marrow.Core } {
+    with_client_state(|mut m: Synapse| { m.cfg_dirty = true })
+}
+
+/// Server-side execution of companion-triggered `/synapses_exec <op>` commands (from MCP tools).
+pub fn on_command_exec() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
+    let raw: str = marrow.Core.command_text().trim()
+    let prefix: str = "synapses_exec "
+    if !raw.starts_with(prefix) { return }
+    marrow.Core.cancel_event()
+    let op: str = raw[prefix.len()..].trim()
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let sender: u32 = if ev.player_id == 0u32 { marrow.LOCAL_PLAYER_ID } else { ev.player_id }
+    with_server_state(|mut st: ServerState| { st.exec_op(sender, op) })
+}
+
+/// Server-side tick: drains client stage/builder net requests and advances chunked mega-builds.
+pub fn on_server_tick() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
+    with_server_state(|mut st: ServerState| {
+        st.tick_count += 1u64
+        while marrow.Net.recv(NET_C2S_OP, mut st.rx_buf) is .Some((sender_id, len)) {
+            let n: u64 = std.num.min(len.to_u64(), st.rx_buf.len())
+            let op: str = std.text.from_utf8_lossy(st.rx_buf[0u64..n])
+            st.exec_op(sender_id, op)
+        }
+        if st.builder.is_busy() {
+            let finished: bool = st.builder.step_tick()
+            if finished {
+                let _: bool = marrow.Net.send_player(st.notify_player, NET_S2C_SYNC, "done|${st.builder.active_name}")
+            } else if (st.tick_count % 2u64) == 0u64 {
+                let _: bool = marrow.Net.send_player(st.notify_player, NET_S2C_SYNC, "build|${st.builder.active_name}|${st.builder.placed_blocks}|${st.builder.total_blocks}")
+            }
+        }
+    })
+}
+
+/// Frees client and server state before a reload.
+pub fn on_shutdown() needs { marrow.Core } {
+    let ch: u64 = marrow.Core.state_handle_get_domain(DOMAIN_CLIENT)
+    if ch != 0u64 {
+        let _ = marrow.Core.state_handle_set_domain(DOMAIN_CLIENT, 0u64)
+        let _ = std.hot.try_box_drop<Synapse>(ch)
+    }
+    let sh: u64 = marrow.Core.state_handle_get_domain(DOMAIN_SERVER)
+    if sh != 0u64 {
+        let _ = marrow.Core.state_handle_set_domain(DOMAIN_SERVER, 0u64)
+        let _ = std.hot.try_box_drop<ServerState>(sh)
+    }
+}
