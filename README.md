@@ -35,10 +35,12 @@ The primary command is `/synapses`. `/synapse` and `/syn` remain as aliases; `/a
 | Command or key | What it does |
 | --- | --- |
 | `J` or `/synapses` | Open Synapse Studio (Chat, Stages, and Builder tabs plus Thread rail) |
-| `/synapses <prompt>` | Ask the agent on the active thread |
+| `/synapses <prompt>` | Chat with your agent on the active thread (echoed with thread tag) |
+| `/synapses #<id> <prompt>` | Switch to thread `#<id>` and send a prompt in one chat command |
 | Hold `R` | Push-to-talk voice prompt, up to a minute |
 | `/synapses new [title]` | Start a new conversation thread and switch to it |
-| `/synapses thread [id\|name]` | List threads or switch to one |
+| `/synapses thread [id\|name]` | List threads or switch to one (prints recent context in chat) |
+| `/synapses history` | Show recent messages from the active thread in Minecraft chat |
 | `/synapses stage new [preset] [name]` | Carve an isolated 48x32x48 sky-grid cube (`lab`, `grass`, `studio`, `night`, `arena`, `void`) and teleport there |
 | `/synapses stage tp\|reset\|clear [id]` | Teleport to, reset, or clear a workspace cube |
 | `/synapses stage env <day\|night\|sunset\|clear\|rain>` | Set scene lighting and weather |
@@ -47,12 +49,12 @@ The primary command is `/synapses`. `/synapse` and `/syn` remain as aliases; `/a
 | `/synapses hud` | Toggle the Echo HUD dock |
 | `/synapses status` / `/synapses cancel` | Check status or cancel the running request |
 
-## Echo Spatial Workbench and HUD
+## Echo UI and HUD
 
-Synapse uses Echo's `Panel`, `Insets`, `Widget`, `HudProfile`, `Signal`, and `Blueprint` APIs, paired with Marrow's `Ui.block_scene` and `Ui.item`:
+Synapse follows Marrow's Design Bible (neutral achromatic deepslate `#222222`, recessed wells `#141414`, bone ink `#f2f2ef`, one Marrow crimson primary CTA `#b81d34`, top-left light bevels, and zero screen dimming) using Echo's `Panel`, `Insets`, `Widget`, `HudProfile`, `Signal`, and `Blueprint` APIs:
 
-- **Minimal HUD Strip:** compact Echo HUD pill showing live agent state (`READY`, `WORKING`, `LISTENING`, `RELOADING`), active thread, active stage, live mega-builder progress bar, and crisp `[J]` / `[R]` keycap badges.
-- **Right-Docked Spatial Workbench (`J` or `/synapses`):** slides in along the right edge with zero screen dimming so the live Minecraft world stays bright and unobstructed beside you. Includes horizontal thread pills + `+`, live `@here` coordinate injection for world-aware prompts, pixel-measured word-wrapped chat cards, visual 2x3 Stage cards with 3D block icons and atmosphere bar, and a Builder tab with a live rotating 3D Renderpearl structure preview, real 3D material icons with tooltips, 90-degree rotation, one-click building, and Undo.
+- **Quiet Live HUD Plate:** stays completely invisible when idle so Minecraft leads, and appears only while listening, working, reloading, or placing a mega-structure.
+- **Tactile Deepslate Panel (`J` or `/synapses`):** Stone Tab Strip (`Chat`, `Stages`, `Build`) above an unbroken raised deepslate panel with zero backdrop dimming. Chat in-panel or directly in Minecraft chat (`/synapses <prompt>`, `/synapses #2 <prompt>`, `/synapses history`) with full thread syncing, one-click `@here` coordinates, 6 workspace cube presets, and 8 mega-structures with native recessed Minecraft material slots.
 
 ## Any agent
 

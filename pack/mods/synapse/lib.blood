@@ -12,7 +12,7 @@ pub const STUDIO_KEY: u32 = marrow.KEY_J
 /// Samples moved per microphone read. A tick brings 2400.
 pub const CHUNK: u64 = 4800u64
 
-priv const USAGE: str = "§7[synapses] §f/synapses§7 (open UI), §f/synapses <prompt>§7, §fnew [title]§7, §fthread <id>§7, §fstage new|tp|reset|clear§7, §fbuild <preset|undo>§7, §fstatus§7, §fcancel§7, §f[J]§7 UI, hold §f[R]§7 talk"
+priv const USAGE: str = "§7[synapses] §f/synapses§7 (open UI), §f/synapses <prompt>§7, §f#<id> <prompt>§7, §fnew [title]§7, §fthread <id>§7, §fhistory§7, §fstage new|tp|reset|clear§7, §fbuild <preset|undo>§7, §f[J]§7 UI, hold §f[R]§7 talk"
 priv const NO_AGENT: str = "§c[synapses] start the game with -Dmarrow.agent=true to talk to synapsed"
 priv const NO_MIC: str = "§c[synapses] the microphone could not be opened"
 
@@ -234,9 +234,31 @@ priv fn Synapse.pump(mut m: Synapse) -> bool needs { marrow.Core, marrow.Mic } {
 priv fn Synapse.send_prompt(mut m: Synapse, text: str) needs { marrow.Core, marrow.Ui } {
     let tid: u32 = m.threads.active_id
     m.threads.push_msg(tid, .Player, text.clone())
+    let title: str = m.threads.active_title()
+    chat("§7[#${tid} ${title}] §fyou: §7${text}")
     if emit_agent(TAG_PROMPT, "${tid}|${text}", false) {
         m.ui.status = .Working
         m.ui.elapsed_s = 0u32
+    }
+}
+
+priv fn Synapse.show_thread_history(m: Synapse, max_lines: u64) needs { marrow.Ui } {
+    let .Some(idx) = m.threads.index_of(m.threads.active_id) else { return }
+    let th: Thread = m.threads.items[idx]
+    let n: u64 = th.messages.len()
+    if n == 0u64 {
+        chat("§7[#${th.id} ${th.title}] no messages yet")
+        return
+    }
+    let start: u64 = if n > max_lines { n - max_lines } else { 0u64 }
+    for i in start..n {
+        let msg: ThreadMsg = th.messages[i]
+        let prefix: str = match msg.role {
+            .Player => "§fyou: §7",
+            .Agent => "§aagent: §f",
+            .System => "§8synapse: §7",
+        }
+        chat("§7[#${th.id}] ${prefix}${msg.text}")
     }
 }
 
@@ -255,6 +277,7 @@ priv fn Synapse.switch_thread(mut m: Synapse, id: u32) needs { marrow.Core, marr
     let label: str = m.threads.active_title()
     let _: bool = emit_agent(TAG_THREAD_SWITCH, "${id}", true)
     chat("§a[synapses] §fswitched to thread #${id}: ${label}")
+    m.show_thread_history(3u64)
 }
 
 priv fn Synapse.stage_new(mut m: Synapse, preset: StagePreset, name: str) needs { marrow.Core, marrow.Net, marrow.Ui } {
@@ -555,6 +578,14 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.Net } {
                 let _: bool = emit_agent(TAG_CANCEL, "", false)
             },
             .Prompt { text } => m.send_prompt(text),
+            .PromptThread { id, text } => {
+                if !m.threads.switch_to(id) {
+                    chat("§c[synapses] thread #${id} not found. Run §f/synapses threads")
+                } else {
+                    let _: bool = emit_agent(TAG_THREAD_SWITCH, "${id}", true)
+                    m.send_prompt(text)
+                }
+            },
             .ThreadNew { title } => m.create_thread(title),
             .ThreadList => {
                 chat("§a[synapses] §fthreads (${m.threads.items.len()}):")
@@ -564,6 +595,7 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.Net } {
                     chat("${mark}#${th.id} §f${th.title} §7(${th.messages.len()} msgs)")
                 }
             },
+            .ThreadHistory => m.show_thread_history(8u64),
             .ThreadSwitch { query } => match m.threads.find_query(query) {
                 .Some(id) => m.switch_thread(id),
                 .None => chat("§c[synapses] no thread matching '${query}'"),
@@ -635,7 +667,7 @@ pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui } {
 }
 
 /// Renders either the right-docked spatial Synapse Workbench or the minimalist Echo HUD dock.
-pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.WorldRead, marrow.Net } {
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.WorldRead, marrow.Net } {
     with_client_state(|mut m: Synapse| {
         m.pull_config()
         if m.ui.open {
