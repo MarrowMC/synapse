@@ -6,9 +6,9 @@ Synapse Studio uses [Echo](https://github.com/MarrowMC/echo) for chat, workspace
 
 ## Set up the game
 
-Use Minecraft `26.4.1` and Marrow `0.3.8` or newer in the `0.3` series. Update both the mod and the `synapsed` companion to `0.2.3`.
+Use Minecraft `26.4.1` and Marrow `0.3.8` or newer in the `0.3` series. Update both the mod and the `synapsed` companion to `0.2.4`.
 
-The [Apple Silicon bundle](https://github.com/MarrowMC/synapse/releases/tag/v0.2.3) includes both parts, built with Marrow `0.3.23`. Extract it and skip to step 1. If you installed the mod through the registry, use just the companion from the bundle or build it from source.
+The [Apple Silicon bundle](https://github.com/MarrowMC/synapse/releases/tag/v0.2.4) includes both parts, built with Marrow `0.3.23`. Extract it and skip to step 1. If you installed the mod through the registry, use just the companion from the bundle or build it from source.
 
 To build from source, use Blood `0.0.26` and run both commands from the same checkout.
 
