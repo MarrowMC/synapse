@@ -3,6 +3,8 @@ namespace synapsed
 
 /// Maximum threads kept in memory.
 pub const MAX_THREADS: u64 = 128u64
+/// Maximum messages retained per thread for MCP `thread_history`.
+pub const MAX_THREAD_HISTORY: u64 = 32u64
 
 /// One conversation thread between the player and their coding agent.
 pub struct Thread {
@@ -16,6 +18,7 @@ pub struct Thread {
     pub is_t3: bool
     priv pending: str
     priv recent: Vec<str>
+    priv messages: Vec<(str, str)>
     /// Number of exchanges recorded on this thread.
     pub turns: u32
 }
@@ -35,7 +38,7 @@ pub struct ThreadStore {
 /// Starts with one default `"Main"` thread.
 pub fn ThreadStore.new() -> ThreadStore {
     let items: Vec<Thread> = Vec.new<Thread>()
-    items.push(Thread { id: 1u32, title: "Main", external_id: "", is_t3: false, pending: "", recent: Vec.new<str>(), turns: 0u32 })
+    items.push(Thread { id: 1u32, title: "Main", external_id: "", is_t3: false, pending: "", recent: Vec.new<str>(), messages: Vec.new<(str, str)>(), turns: 0u32 })
     ThreadStore { items: move items, active_id: 1u32, next_id: 2u32, reply_seq: 0u64 }
 }
 
@@ -103,7 +106,7 @@ pub fn ThreadStore.upsert_external(mut store: ThreadStore, external_id: str, raw
     let id: u32 = store.next_id
     store.next_id += 1u32
     let title: str = clean_thread_title(raw_title, id)
-    store.items.push(Thread { id, title, external_id: eid, is_t3, pending: "", recent: Vec.new<str>(), turns: 0u32 })
+    store.items.push(Thread { id, title, external_id: eid, is_t3, pending: "", recent: Vec.new<str>(), messages: Vec.new<(str, str)>(), turns: 0u32 })
     (id, true)
 }
 
@@ -132,7 +135,7 @@ pub fn ThreadStore.create(mut store: ThreadStore, requested_id: u32, raw_title: 
         nid
     }
     let title: str = clean_thread_title(raw_title, id)
-    store.items.push(Thread { id, title, external_id: "", is_t3: false, pending: "", recent: Vec.new<str>(), turns: 0u32 })
+    store.items.push(Thread { id, title, external_id: "", is_t3: false, pending: "", recent: Vec.new<str>(), messages: Vec.new<(str, str)>(), turns: 0u32 })
     store.active_id = id
     id
 }
@@ -161,15 +164,33 @@ pub fn ThreadStore.history(store: ThreadStore, id: u32) -> str {
     out.into_str_lossy()
 }
 
-/// Count a completed turn. Only the CLI needs a bounded transcript for the next process.
+priv fn push_thread_msg(mut msgs: Vec<(str, str)>, role: str, text: str) {
+    if text == "" { return }
+    while msgs.len() >= MAX_THREAD_HISTORY {
+        let _ = msgs.remove(0u64) ?? ("", "")
+    }
+    msgs.push((role.clone(), text.clone()))
+}
+
+/// Records a completed turn and keeps bounded transcripts for CLI stdin (last 4 turns)
+/// and MCP `thread_history` (last `MAX_THREAD_HISTORY` messages).
 pub fn ThreadStore.complete(mut store: ThreadStore, id: u32, answer: Option<str>) {
     let .Some(i) = store.index_of(id) else { return }
     store.items[i].turns += 1u32
     let prompt: str = std.mem.replace<str>(mut store.items[i].pending, "")
     if answer is .Some(text) {
+        let clean: str = tidy(text, REPLY_BYTES)
         if store.items[i].recent.len() == 4u64 { let _ = store.items[i].recent.remove(0u64) ?? "" }
-        store.items[i].recent.push("Player: ${prompt}\nAgent: ${tidy(text, REPLY_BYTES)}\n")
+        store.items[i].recent.push("Player: ${prompt}\nAgent: ${clean}\n")
+        push_thread_msg(mut store.items[i].messages, "player", prompt)
+        push_thread_msg(mut store.items[i].messages, "agent", clean)
     }
+}
+
+/// Records an unsolicited agent reply (such as an MCP greeting) in `thread_history`.
+pub fn ThreadStore.note_reply(mut store: ThreadStore, id: u32, text: str) {
+    let .Some(i) = store.index_of(id) else { return }
+    push_thread_msg(mut store.items[i].messages, "agent", tidy(text, REPLY_BYTES))
 }
 
 /// Auto-titles an untitled thread from its first prompt.
@@ -212,17 +233,48 @@ pub fn ThreadStore.next_reply_sync(mut store: ThreadStore, id: u32, role: str, t
     "${prefix}${body}"
 }
 
-/// Formats a human-readable summary of all threads for MCP `thread_list`.
-pub fn ThreadStore.describe(store: ThreadStore) -> str {
+/// Encodes all threads and the active thread ID as JSON for MCP `thread_list`.
+pub fn ThreadStore.to_json(store: ThreadStore) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_str("Active thread: #${store.active_id} (${store.title(store.active_id)})\n")
+    b.push_str("{\"active_id\":${store.active_id},\"threads\":[")
     for i in 0u64..store.items.len() {
+        if i > 0u64 { b.push_byte(',') }
         let th: Thread = store.items[i]
-        let star: str = if th.id == store.active_id { "*" } else { " " }
-        let tag: str = if th.is_t3 { " [T3:${th.external_id}]" } else { "" }
-        b.push_str("${star} #${th.id}: ${th.title}${tag} (turns=${th.turns})\n")
+        b.push_str("{\"id\":${th.id},\"title\":")
+        std.json.push_str(mut b, th.title)
+        b.push_str(",\"external_id\":")
+        std.json.push_str(mut b, th.external_id)
+        b.push_str(",\"is_t3\":${th.is_t3},\"turns\":${th.turns},\"active\":${th.id == store.active_id}}")
     }
+    b.push_str("]}")
     b.into_str_lossy()
+}
+
+/// Encodes up to `limit` most recent session messages on thread `id` as JSON for MCP `thread_history`.
+/// Returns `.None` when `id` does not exist.
+pub fn ThreadStore.history_json(store: ThreadStore, id: u32, limit: u64) -> Option<str> {
+    let .Some(i) = store.index_of(id) else { return .None }
+    let th: Thread = store.items[i]
+    let cap: u64 = std.num.max(1u64, std.num.min(limit, MAX_THREAD_HISTORY))
+    let n: u64 = th.messages.len()
+    let start: u64 = if n > cap { n - cap } else { 0u64 }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"thread_id\":${th.id},\"title\":")
+    std.json.push_str(mut b, th.title)
+    b.push_str(",\"external_id\":")
+    std.json.push_str(mut b, th.external_id)
+    b.push_str(",\"is_t3\":${th.is_t3},\"turns\":${th.turns},\"messages\":[")
+    for k in start..n {
+        if k > start { b.push_byte(',') }
+        let (role, text): (str, str) = th.messages[k]
+        b.push_str("{\"role\":")
+        std.json.push_str(mut b, role)
+        b.push_str(",\"text\":")
+        std.json.push_str(mut b, text)
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    .Some(b.into_str_lossy())
 }
 
 /// Parses an optional `"<thread_id>|<text>"` payload from `TAG_PROMPT`.

@@ -1018,3 +1018,55 @@ test "issue_13_expired_agent_does_not_revive_after_mod_reload" {
         on_shutdown()
     }
 }
+
+test "stage leave returns to original pre-stage pose and stage env reports missing companion" {
+    assert parse_command("synapses stage leave") is .Some(.StageLeave)
+    assert parse_command("synapses stage back") is .Some(.StageLeave)
+    assert parse_command("synapses stage exit") is .Some(.StageLeave)
+    assert parse_command("synapses stage return") is .Some(.StageLeave)
+
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let home: marrow.Vec3d = marrow.Vec3d { x: 12.5f64, y: 70.0f64, z: -34.5f64 }
+    let _: ai.EntityId = marrow.sim_add_player(s, marrow.LOCAL_PLAYER_ID, 0i32, home)
+    provide { marrow.SimHost(s) } {
+        assert marrow.WorldWrite.player_teleport(marrow.LOCAL_PLAYER_ID, 0i32, home, 30.0f32, -10.0f32)
+        let srv: ServerState = ServerState.new()
+        srv.exec_op(marrow.LOCAL_PLAYER_ID, "stage_new|1|lab|Lab 1")
+        assert marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID).x >= 1000.0f64
+        // Hopping to a second stage must keep the original Overworld return pose.
+        srv.exec_op(marrow.LOCAL_PLAYER_ID, "stage_tp|2|studio|Set 2")
+        assert marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID).x >= 1128.0f64
+        srv.exec_op(marrow.LOCAL_PLAYER_ID, "stage_leave")
+        let back: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+        assert back.x == 12.5f64 && back.y == 70.0f64 && back.z == -34.5f64
+        assert srv.stages.active_id == 0u32
+        let .Some((_, byaw, bpitch)) = marrow.WorldRead.player_pose(marrow.LOCAL_PLAYER_ID) else { assert false; return }
+        assert byaw == 30.0f32 && bpitch == -10.0f32
+
+        // Second leave without a saved pose leaves the player in place.
+        srv.exec_op(marrow.LOCAL_PLAYER_ID, "stage_leave")
+        assert marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID).x == 12.5f64
+
+        // Stage env without a running companion reports failure instead of green confirmation.
+        type_command(s, "synapses stage env night")
+        let err_msg: str = last_message(s)
+        assert err_msg.contains("could not change environment") && !err_msg.contains("requested environment")
+        assert marrow.sim_take_dev_events(s).is_empty()
+
+        // Unknown env mode fails loudly even when a companion is active.
+        marrow.sim_set_agent_active(s, true)
+        configure(s, "synapse.agent.1", "81|Mira|123")
+        type_command(s, "synapses stage env bogus")
+        assert last_message(s).contains("unknown environment")
+        assert marrow.sim_take_dev_events(s).is_empty()
+
+        // Valid env mode with an active companion emits stage_env and confirms the request.
+        type_command(s, "synapses stage env night")
+        assert last_message(s).contains("requested environment")
+        let evs: Vec<marrow.SimDevEvent> = marrow.sim_take_dev_events(s)
+        assert evs.len() == 1u64 && evs[0u64].payload[0u64] == TAG_STAGE_OP.to_u8()
+        assert std.bytes.eq(evs[0u64].payload.view_of()[1u64..], "stage_env|night")
+        on_shutdown()
+    }
+}

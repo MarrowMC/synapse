@@ -111,17 +111,20 @@ pub fn StageStore.encode_list(store: StageStore) -> str {
     b.into_str_lossy()
 }
 
-/// Formats a readable stage list for MCP `stage_list`.
-pub fn StageStore.describe(store: StageStore) -> str {
-    if store.items.len() == 0u64 {
-        return "No workspace stages yet. Call stage_create with preset lab|grass|studio|night|arena|void."
-    }
+/// Encodes all workspace stages and the active stage ID as JSON for MCP `stage_list`.
+pub fn StageStore.to_json(store: StageStore) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"active_id\":${store.active_id},\"stages\":[")
     for i in 0u64..store.items.len() {
+        if i > 0u64 { b.push_byte(',') }
         let s: StageRec = store.items[i]
-        let mark: str = if s.id == store.active_id { "*" } else { " " }
-        b.push_str("${mark} #${s.id} ${s.name} [${s.preset}] origin=(${s.ox},${s.oy},${s.oz}) size=48x32x48\n")
+        b.push_str("{\"id\":${s.id},\"name\":")
+        std.json.push_str(mut b, s.name)
+        b.push_str(",\"preset\":")
+        std.json.push_str(mut b, s.preset)
+        b.push_str(",\"origin\":{\"x\":${s.ox},\"y\":${s.oy},\"z\":${s.oz}},\"size\":{\"x\":48,\"y\":32,\"z\":48},\"active\":${s.id == store.active_id}}")
     }
+    b.push_str("]}")
     b.into_str_lossy()
 }
 

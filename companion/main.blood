@@ -237,6 +237,8 @@ priv fn Daemon.receive_stage_op(mut d: Daemon, payload: str) needs { std.sys.Net
     } else if kind == "stage_tp" && parts.len() >= 2u64 {
         let id: u32 = parse_u32_simple(parts[1u64]) ?? 0u32
         if id > 0u32 { d.stages.active_id = id }
+    } else if kind == "stage_leave" {
+        d.stages.set_active(0u32)
     } else if kind == "stage_active" && parts.len() >= 2u64 {
         d.stages.set_active(parse_u32_simple(parts[1u64]) ?? 0u32)
     } else if kind == "stage_clear_all" {
@@ -574,15 +576,18 @@ priv fn Daemon.answer_call(mut d: Daemon, call: Call) -> bool needs { std.sys.Cl
             let owed: bool = d.seat is .Asked
             let tid: u32 = if owed { d.jq.job.destination(d.threads.active_id) } else { d.threads.active_id }
             if d.seat is .Away { d.seat = .Free }
-            if !d.send_reply(tid, tidy(text, REPLY_BYTES)) {
+            let said: str = tidy(text, REPLY_BYTES)
+            if !d.send_reply(tid, said.clone()) {
                 return answer(tool_text(id, "Not shown: could not reach Minecraft chat. Check the game and retry."))
             }
             if owed {
                 d.seat = .Free
-                d.threads.complete(tid, .None)
+                d.threads.complete(tid, .Some(said))
                 if d.inbox.len() == 0u64 {
                     d.handle(.Ended { ok: true, text: "" })
                 }
+            } else {
+                d.threads.note_reply(tid, said)
             }
             let extra: str = if d.inbox.len() > 0u64 { " Another player message is waiting." } else { "" }
             answer(tool_text(id, "Shown.${extra} ${d.next_step()}"))
@@ -595,7 +600,14 @@ priv fn Daemon.answer_call(mut d: Daemon, call: Call) -> bool needs { std.sys.Cl
             d.show("§fcreated thread #${tid}: ${d.threads.title(d.threads.active_id)}", "system")
             answer(tool_text(id, "Created and switched to thread #${tid}: ${d.threads.title(d.threads.active_id)}"))
         },
-        .ThreadList { id } => answer(tool_text(id, d.threads.describe())),
+        .ThreadList { id } => answer(tool_text(id, d.threads.to_json())),
+        .ThreadHistory { id, thread_id, limit } => {
+            let target: u32 = if thread_id == 0u32 { d.threads.active_id } else { thread_id }
+            match d.threads.history_json(target, limit) {
+                .Some(js) => answer(tool_text(id, js)),
+                .None => answer(refusal(id, -32602i64, "thread #${target} does not exist")),
+            }
+        },
         .ThreadSwitch { id, thread_id } => {
             if !d.threads.switch_to(thread_id) {
                 return answer(refusal(id, -32602i64, "thread #${thread_id} does not exist"))
@@ -626,7 +638,7 @@ priv fn Daemon.answer_call(mut d: Daemon, call: Call) -> bool needs { std.sys.Cl
                 "Registered stage #${rec.id} '${rec.name}', but the game is not running."
             }))
         },
-        .StageList { id } => answer(tool_text(id, d.stages.describe())),
+        .StageList { id } => answer(tool_text(id, d.stages.to_json())),
         .StageTeleport { id, stage_id } => {
             let .Some(idx) = d.stages.index_of(stage_id) else {
                 return answer(refusal(id, -32602i64, "stage #${stage_id} does not exist"))
@@ -636,6 +648,12 @@ priv fn Daemon.answer_call(mut d: Daemon, call: Call) -> bool needs { std.sys.Cl
             d.find_game()
             let ok: bool = d.exec_game("/synapses_exec stage_tp|${rec.id}|${rec.preset}|${rec.name}")
             answer(tool_text(id, if ok { "Teleported player to stage #${rec.id} '${rec.name}'." } else { "Game is not running." }))
+        },
+        .StageLeave { id } => {
+            d.find_game()
+            let ok: bool = d.exec_game("/synapses_exec stage_leave")
+            if ok { d.stages.set_active(0u32) }
+            answer(tool_text(id, if ok { "Requested return from the active workspace stage." } else { "Game is not running." }))
         },
         .StageReset { id, stage_id } => {
             let target: u32 = if stage_id == 0u32 { d.stages.active_id } else { stage_id }
