@@ -848,3 +848,44 @@ test "Studio places thread and chat wells side by side on short high-scale viewp
         assert m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages) is .SwitchThread { id: 1u32 }
     }
 }
+
+test "empty imported T3 threads explain that history starts in this session" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let m: Synapse = Synapse.new()
+    provide { marrow.SimHost(s) } {
+        configure(s, "synapse.agent.1", "81|Mira|123")
+        configure(s, "synapse.81.tp", "1")
+        configure(s, "synapse.81.t.0", "1:Main;2:t3:Older T3;3:Fresh Local")
+        m.sync_agents(true)
+        assert m.contacts[1u64].threads.items[1u64].messages.is_empty()
+
+        m.switch_thread(2u32)
+        let t3_chat: str = last_message(s)
+        assert t3_chat.contains("imported from T3 Code") && t3_chat.contains("starts in this session")
+        assert !t3_chat.contains("no messages yet")
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.record_draws = true
+            st.glyphs.clear()
+        })
+        let _: UiAction = m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages)
+        let drawn: str = std.sync.Shared.with_mutex<marrow.SimState, str>(s, |mut st: marrow.SimState| -> str {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            for i in 0u64..st.glyphs.len() {
+                if st.glyphs[i].id.starts_with("syn.m.empty.") {
+                    if b.len() > 0u64 { b.push_byte(' ') }
+                    b.push_str(st.glyphs[i].content)
+                }
+            }
+            b.into_str_lossy()
+        })
+        assert drawn.contains("Imported from T3 Code.") && drawn.contains("history here starts in this session.")
+        assert m.contacts[1u64].threads.items[1u64].messages.is_empty()
+
+        // Non-T3 empty thread keeps the plain empty-state message.
+        m.switch_thread(3u32)
+        assert last_message(s).contains("no messages yet")
+        on_shutdown()
+    }
+}

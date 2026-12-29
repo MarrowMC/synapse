@@ -258,7 +258,11 @@ priv fn Synapse.show_thread_history(m: Synapse, max_lines: u64) needs { marrow.U
     let th: Thread = m.contacts[m.selected].threads.items[idx]
     let n: u64 = th.messages.len()
     if n == 0u64 {
-        chat("§7[#${th.id} ${th.title}] no messages yet")
+        if th.is_t3 {
+            chat("§7[#${th.id} ${th.title}] imported from T3 Code; earlier messages are not loaded, history starts in this session")
+        } else {
+            chat("§7[#${th.id} ${th.title}] no messages yet")
+        }
         return
     }
     let start: u64 = if n > max_lines { n - max_lines } else { 0u64 }

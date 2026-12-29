@@ -554,6 +554,11 @@ priv fn draw_prompt_view(mut ui: StudioUi, contact: Contact, agent: str, stages:
     }
 
     marrow.Ui.push_clip(area)
+    if msgs.is_empty() {
+        let hint: str = if threads.items[idx].is_t3 { "Imported from T3 Code. Earlier messages are not loaded; history here starts in this session." } else { "No messages yet. Type below or hold R to talk." }
+        let hrows: Vec<str> = wrap_text(hint, inner_w)
+        for k in 0u64..hrows.len() { ui_text("syn.m.empty.${k}", hrows[k], area.x + 2.0f32, area.y + 2.0f32 + k.to_f32() * 11.0f32, MC_INK_3) }
+    }
     let my: f32 = area.y - scroll
     for i in 0u64..msgs.len() {
         let rows: Vec<str> = wrapped[i]
