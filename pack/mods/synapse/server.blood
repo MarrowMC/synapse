@@ -7,6 +7,7 @@ pub struct ServerState {
     pub npcs: Vec<Npc>
     /// Read fresh companion leases during the next server tick.
     pub agents_dirty: bool
+    priv leases_loaded: bool
     /// How agents appear. Read from the saved setting when the first agent joins.
     pub look: Option<AgentLook>
     priv swept_at: Option<(i32, marrow.Vec3d)>
@@ -26,6 +27,7 @@ pub fn ServerState.new() -> ServerState {
     ServerState {
         npcs: npcs_new(),
         agents_dirty: true,
+        leases_loaded: false,
         look: .None,
         swept_at: .None,
         stages: StageDeck.new(),
