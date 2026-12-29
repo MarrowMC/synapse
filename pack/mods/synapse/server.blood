@@ -19,6 +19,7 @@ pub struct ServerState {
     pub notify_player: u32
     /// Tick counter used to throttle progress sync packets.
     pub tick_count: u64
+    priv return_poses: Vec<(u32, i32, marrow.Vec3d, f32, f32)>
     priv rx_buf: [u8; 4096]
 }
 
@@ -34,7 +35,35 @@ pub fn ServerState.new() -> ServerState {
         builder: BuildEngine.new(),
         notify_player: marrow.LOCAL_PLAYER_ID,
         tick_count: 0u64,
+        return_poses: Vec.new<(u32, i32, marrow.Vec3d, f32, f32)>(),
         rx_buf: [0u8; 4096],
+    }
+}
+
+priv fn save_return_pose(mut st: ServerState, player_id: u32) needs { marrow.WorldRead } {
+    for i in 0u64..st.return_poses.len() {
+        if st.return_poses[i].0 == player_id { return }
+    }
+    let dim: i32 = marrow.WorldRead.player_dim(player_id)
+    let (pos, yaw, pitch): (marrow.Vec3d, f32, f32) = match marrow.WorldRead.player_pose(player_id) {
+        .Some(p) => p,
+        .None => (marrow.WorldRead.player_pos(player_id), 0.0f32, 0.0f32),
+    }
+    if st.return_poses.len() >= 32u64 {
+        let _ = try { st.return_poses.remove(0u64)? } catch { std.NotFound { .. } => (0u32, 0i32, pos, 0.0f32, 0.0f32) }
+    }
+    st.return_poses.push((player_id, dim, pos, yaw, pitch))
+}
+
+/// Discards any saved pre-stage return pose for `player_id` (for example on disconnect).
+pub fn ServerState.drop_return_pose(mut st: ServerState, player_id: u32) {
+    let i: u64 = 0u64
+    while i < st.return_poses.len() {
+        if st.return_poses[i].0 == player_id {
+            let _ = try { st.return_poses.remove(i)? } catch { std.NotFound { .. } => return }
+            return
+        }
+        i += 1u64
     }
 }
 
@@ -96,6 +125,7 @@ pub fn ServerState.exec_op(mut st: ServerState, sender_id: u32, raw: str) needs 
         let stage: Stage = ensure_server_stage(mut st, id, parts[2u64], parts[3u64])
         let ops: Vec<BuildOp> = stage_construct_ops(stage)
         let _: u64 = st.builder.enqueue(stage.name, stage.dim, stage.ox, stage.oy, stage.oz, STAGE_SIZE, STAGE_SIZE, 0u8, ops, false)
+        save_return_pose(mut st, sender_id)
         let (pos, yaw, pitch): (marrow.Vec3d, f32, f32) = stage.spawn_pose()
         let _: bool = marrow.WorldWrite.player_teleport(sender_id, stage.dim, pos, yaw, pitch)
         let _: bool = marrow.Net.send_player(sender_id, NET_S2C_SYNC, encode_stages_sync(st.stages))
@@ -105,8 +135,26 @@ pub fn ServerState.exec_op(mut st: ServerState, sender_id: u32, raw: str) needs 
         let id: u32 = parse_u32_ascii(parts[1u64]) ?? st.stages.active_id
         let stage: Stage = ensure_server_stage(mut st, id, if parts.len() >= 3u64 { parts[2u64] } else { "lab" }, if parts.len() >= 4u64 { parts[3u64] } else { "" })
         st.stages.active_id = stage.id
+        save_return_pose(mut st, sender_id)
         let (pos, yaw, pitch): (marrow.Vec3d, f32, f32) = stage.spawn_pose()
         let _: bool = marrow.WorldWrite.player_teleport(sender_id, stage.dim, pos, yaw, pitch)
+        return
+    }
+    if kind == "stage_leave" {
+        for i in 0u64..st.return_poses.len() {
+            let (pid, dim, pos, yaw, pitch) = st.return_poses[i]
+            if pid == sender_id {
+                if marrow.WorldWrite.player_teleport(sender_id, dim, pos, yaw, pitch) {
+                    st.drop_return_pose(sender_id)
+                    st.stages.active_id = 0u32
+                    let _: bool = marrow.Net.send_player(sender_id, NET_S2C_SYNC, "stage_left|ok")
+                } else {
+                    let _: bool = marrow.Net.send_player(sender_id, NET_S2C_SYNC, "stage_left|fail")
+                }
+                return
+            }
+        }
+        let _: bool = marrow.Net.send_player(sender_id, NET_S2C_SYNC, "stage_left|none")
         return
     }
     if kind == "stage_reset" && parts.len() >= 2u64 {

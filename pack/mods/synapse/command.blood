@@ -104,6 +104,8 @@ pub enum Command {
     StageNew { preset: str, name: str }
     /// Teleport to an existing stage.
     StageTeleport { query: str }
+    /// Leave the active stage and return to the saved pre-stage position.
+    StageLeave
     /// Reset a stage's floor, lighting, and boundary markers.
     StageReset { query: str }
     /// Clear structures inside a stage.
@@ -149,6 +151,7 @@ priv fn parse_stage_cmd(rest: str) -> Command {
         return .StageNew { preset: "lab", name: tail }
     }
     if sub == "tp" || sub == "go" || sub == "join" { return .StageTeleport { query: tail } }
+    if sub == "leave" || sub == "exit" || sub == "back" || sub == "return" { return .StageLeave }
     if sub == "reset" { return .StageReset { query: tail } }
     if sub == "clear" { return .StageClear { query: tail } }
     if sub == "env" || sub == "time" { return .StageEnv { mode: if tail == "" { "day" } else { tail } } }

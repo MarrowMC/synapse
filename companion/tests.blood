@@ -294,3 +294,61 @@ test "issue_12_stage_store_set_active_and_clear" {
     assert store.items.len() == 0u64 && store.active_id == 0u32 && store.next_id == 1u32
     assert store.encode_list() == "" && store.active_name() == "overworld"
 }
+
+test "MCP exposes valid JSON for thread_list, thread_history, stage_list, and parses stage_leave" {
+    let .Answer { line: list_line } = parse_call("{\"id\":1,\"method\":\"tools/list\"}") else { assert false; return }
+    assert list_line.contains("\"name\":\"thread_history\"") && list_line.contains("\"name\":\"stage_leave\"")
+    let parsed_tools: bool = try {
+        let cur: std.json.Cursor = std.json.Cursor.new(list_line)
+        let arr: std.json.Cursor = cur.field("result")?.field("tools")?
+        let count: u64 = 0u64
+        while arr.next_elem()? is .Some(_) { count += 1u64 }
+        count == 17u64
+    } catch { std.json.Bad { .. } => false }
+    assert parsed_tools
+
+    assert parse_call("{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"stage_leave\",\"arguments\":{}}}") is .StageLeave { .. }
+    assert parse_call("{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"thread_history\",\"arguments\":{\"id\":2,\"limit\":99}}}") is .ThreadHistory { thread_id: 2u32, limit: 32u64, .. }
+    assert parse_call("{\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"thread_history\"}}") is .ThreadHistory { thread_id: 0u32, limit: 16u64, .. }
+    let .Answer { line: bad_th } = parse_call("{\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"thread_history\",\"arguments\":{\"id\":0}}}") else { assert false; return }
+    assert bad_th.contains("\"error\"")
+
+    let ts: ThreadStore = ThreadStore.new()
+    let t2: u32 = ts.create(0u32, "Quote \"A\"")
+    ts.note_reply(t2, "Hello \"world\"")
+    for i in 0u64..20u64 {
+        ts.note_prompt(t2, "Ask ${i}")
+        ts.complete(t2, .Some("Ans ${i}"))
+    }
+    let tj: str = ts.to_json()
+    let ok_tj: bool = try {
+        let c: std.json.Cursor = std.json.Cursor.new(tj)
+        (c.opt_u64("active_id")? ?? 0u64) == 2u64 && c.get_field("threads")?.is_some()
+    } catch { std.json.Bad { .. } => false }
+    assert ok_tj && tj.contains("Quote \\\"A\\\"")
+
+    assert ts.history_json(999u32, 10u64) is .None
+    let .Some(hj_all) = ts.history_json(t2, 32u64) else { assert false; return }
+    let .Some(hj_two) = ts.history_json(t2, 2u64) else { assert false; return }
+    let (n_all, n_two): (u64, u64) = try {
+        let ca: std.json.Cursor = std.json.Cursor.new(hj_all).field("messages")?
+        let na: u64 = 0u64
+        while ca.next_elem()? is .Some(_) { na += 1u64 }
+        let c2: std.json.Cursor = std.json.Cursor.new(hj_two).field("messages")?
+        let n2: u64 = 0u64
+        while c2.next_elem()? is .Some(_) { n2 += 1u64 }
+        (na, n2)
+    } catch { std.json.Bad { .. } => (0u64, 0u64) }
+    assert n_all == MAX_THREAD_HISTORY && n_two == 2u64
+    assert hj_two.contains("Ask 19") && hj_two.contains("Ans 19")
+
+    let ss: StageStore = StageStore.new()
+    assert ss.to_json() == "{\"active_id\":0,\"stages\":[]}"
+    let _: StageRec = ss.upsert(0u32, "studio", "Set \"One\"")
+    let sj: str = ss.to_json()
+    let ok_sj: bool = try {
+        let c: std.json.Cursor = std.json.Cursor.new(sj)
+        (c.opt_u64("active_id")? ?? 0u64) == 1u64 && c.get_field("stages")?.is_some()
+    } catch { std.json.Bad { .. } => false }
+    assert ok_sj && sj.contains("\"origin\":{\"x\":1000,\"y\":128,\"z\":0}") && sj.contains("Set \\\"One\\\"")
+}

@@ -99,6 +99,19 @@ priv fn send_server_op(op: str) -> bool needs { marrow.Net } {
     marrow.Net.send_server(NET_C2S_OP, op)
 }
 
+priv fn Synapse.request_env(m: Synapse, mode: str, use_bar: bool) needs { marrow.Core, marrow.Ui } {
+    let clean: str = ascii_lower(mode.trim())
+    if clean != "day" && clean != "sunset" && clean != "night" && clean != "clear" && clean != "rain" && clean != "thunder" {
+        chat("§c[synapses] unknown environment '${mode}'. Try: day, sunset, night, clear, rain, thunder")
+        return
+    }
+    if m.emit_agent(TAG_STAGE_OP, "stage_env|${clean}", true) {
+        if use_bar { bar("§a[synapses] §frequested environment: ${clean}") } else { chat("§a[synapses] §frequested environment: §b${clean}") }
+    } else {
+        chat("§c[synapses] could not change environment to '${clean}': no active synapsed companion (start synapsed with -Dmarrow.agent=true)")
+    }
+}
+
 priv fn with_client_state(run: (mut Synapse) -> ()) from { run } needs { marrow.Core } {
     let h: u64 = marrow.Core.state_handle_get_domain(DOMAIN_CLIENT)
     if h == 0u64 {
@@ -399,6 +412,13 @@ priv fn Synapse.drain_s2c(mut m: Synapse) needs { marrow.Core, marrow.Net, marro
             m.ui.sync_build(msg[6u64..].clone())
         } else if msg.starts_with("stages|") {
             m.stages.sync_list(msg[7u64..].clone())
+        } else if msg == "stage_left|ok" {
+            m.stages.active_id = 0u32
+            chat("§a[synapses] §freturned from workspace stage")
+        } else if msg == "stage_left|none" {
+            chat("§c[synapses] no saved position to return to")
+        } else if msg == "stage_left|fail" {
+            chat("§c[synapses] could not teleport back to saved position")
         } else if msg.starts_with("done|") {
             let label: str = msg[5u64..].clone()
             m.ui.build_placed = m.ui.build_total
@@ -625,10 +645,11 @@ pub fn on_client_command() needs { marrow.Core, marrow.Mic, marrow.Save, marrow.
                 .Some(idx) => m.stage_clear(m.stages.items[idx].id),
                 .None => chat("§c[synapses] no active stage to clear"),
             },
-            .StageEnv { mode } => {
-                let _: bool = m.emit_agent(TAG_STAGE_OP, "stage_env|${mode}", true)
-                chat("§a[synapses] §frequested environment: §b${mode}")
+            .StageLeave => {
+                let _: bool = send_server_op("stage_leave")
+                let _: bool = m.emit_agent(TAG_STAGE_OP, "stage_leave", true)
             },
+            .StageEnv { mode } => m.request_env(mode, false),
             .BuildList => {
                 let all: Vec<PresetInfo> = builder_presets()
                 chat("§a[synapses] §fbuilder presets (${all.len()}):")
@@ -707,10 +728,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Mic, marrow.Save, marrow.Ui, marr
                 },
                 .ResetStage { id } => m.stage_reset(id),
                 .ClearStage { id } => m.stage_clear(id),
-                .SetEnv { mode } => {
-                    let _: bool = m.emit_agent(TAG_STAGE_OP, "stage_env|${mode}", true)
-                    bar("§a[synapses] §fenvironment: ${mode}")
-                },
+                .SetEnv { mode } => m.request_env(mode, true),
                 .BuildPreset { key, rot } => {
                     m.build_preset(key, rot)
                     m.ui.open = false
@@ -756,6 +774,9 @@ pub fn on_entity_interact() needs { marrow.Core, marrow.Net, marrow.WorldRead } 
 /// Remove our party when the local player leaves the world.
 pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     let id: u32 = marrow.Core.event_context().player_id
+    if marrow.Core.state_handle_get_domain(DOMAIN_SERVER) != 0u64 {
+        with_server_state(|mut st: ServerState| { st.drop_return_pose(id) })
+    }
     if marrow.WorldRead.player_uuid(marrow.LOCAL_PLAYER_ID) is .Some(owner) && marrow.WorldRead.player_uuid(id) != .Some(owner) { return }
     if marrow.Core.state_handle_get_domain(DOMAIN_CLIENT) != 0u64 {
         with_client_state(|mut m: Synapse| {
