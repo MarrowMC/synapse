@@ -1,0 +1,71 @@
+/// Pre-build block-state snapshot used by `BuildEngine.undo`.
+namespace synapse
+
+/// Maximum bounding-box volume captured for undo (matches `WorldWrite.fill_box`'s single-call cap).
+pub const UNDO_MAX_VOLUME: u64 = 262_144u64
+priv const UNDO_TILE: i32 = 16i32
+
+/// Bounding box saved for undo of the most recent structure build.
+@derive(Copy)
+pub struct UndoBounds {
+    /// Dimension ID.
+    pub dim: i32
+    /// Inclusive world coordinates.
+    pub x0: i32
+    pub y0: i32
+    pub z0: i32
+    pub x1: i32
+    pub y1: i32
+    pub z1: i32
+}
+
+/// Inclusive block count of `u`.
+@budget(max_heap_allocs: 0)
+pub fn UndoBounds.volume(u: UndoBounds) -> u64 {
+    (u.x1 - u.x0 + 1i32).to_u64() * (u.y1 - u.y0 + 1i32).to_u64() * (u.z1 - u.z0 + 1i32).to_u64()
+}
+
+/// Captures every loaded non-air block inside `u` into `(coords, states)` using `16x16x16`
+/// `WorldRead.get_blocks` tiles before any build write runs. Returns `false` if `u` exceeds
+/// `UNDO_MAX_VOLUME` so oversized builds never silently wipe unsnapshotted blocks on undo.
+pub fn snapshot_undo_blocks(u: UndoBounds, mut coords: Vec<i32>, mut states: Vec<u32>) -> bool needs { marrow.WorldRead } {
+    coords.clear()
+    states.clear()
+    if u.volume() > UNDO_MAX_VOLUME { return false }
+    let buf: [u32; 4096] = [0u32; 4096]
+    let ty: i32 = u.y0
+    while ty <= u.y1 {
+        let sy: u32 = std.num.min(UNDO_TILE, u.y1 - ty + 1i32).to_u32()
+        let tz: i32 = u.z0
+        while tz <= u.z1 {
+            let sz: u32 = std.num.min(UNDO_TILE, u.z1 - tz + 1i32).to_u32()
+            let tx: i32 = u.x0
+            while tx <= u.x1 {
+                let sx: u32 = std.num.min(UNDO_TILE, u.x1 - tx + 1i32).to_u32()
+                let got: u32 = marrow.WorldRead.get_blocks(u.dim, tx, ty, tz, sx, sy, sz, mut buf)
+                let want: u32 = sx * sy * sz
+                if got == want {
+                    let idx: u64 = 0u64
+                    for dy in 0u32..sy {
+                        for dz in 0u32..sz {
+                            for dx in 0u32..sx {
+                                let sid: u32 = buf[idx]
+                                if sid != 0u32 && sid != marrow.BLOCK_UNLOADED {
+                                    coords.push(tx + dx.to_i32())
+                                    coords.push(ty + dy.to_i32())
+                                    coords.push(tz + dz.to_i32())
+                                    states.push(sid)
+                                }
+                                idx += 1u64
+                            }
+                        }
+                    }
+                }
+                tx += UNDO_TILE
+            }
+            tz += UNDO_TILE
+        }
+        ty += UNDO_TILE
+    }
+    true
+}
