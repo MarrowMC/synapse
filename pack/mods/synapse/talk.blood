@@ -1,0 +1,167 @@
+/// Push-to-talk and double-tap hands-free voice recording state machine.
+namespace synapse
+
+/// Held to talk (push-to-talk) or double-tapped to toggle hands-free recording.
+pub const TALK_KEY: u32 = marrow.KEY_R
+/// Samples moved per microphone read. A tick brings 2400.
+pub const CHUNK: u64 = 4800u64
+/// Maximum press duration (ns) recognized as a quick tap rather than a hold.
+pub const TAP_MAX_NS: u64 = 250_000_000u64
+/// Maximum gap (ns) between first tap release and second tap press for hands-free toggle.
+pub const DOUBLE_TAP_WINDOW_NS: u64 = 400_000_000u64
+priv const TAP_MAX_TICKS: u16 = 4u16
+priv const DOUBLE_TAP_TICKS: u16 = 8u16
+
+/// Where push-to-talk / hands-free recording is.
+@derive(Copy, Eq)
+pub enum Talk {
+    /// Key up, microphone closed.
+    Idle,
+    /// Waiting after a quick tap to see if a second tap toggles hands-free mode.
+    TapWait { until_ns: u64, ticks: u16 },
+    /// Hold-to-talk: key down, waiting for the device.
+    Opening { started_ns: u64, ticks: u16 },
+    /// Hold-to-talk: key down, recording.
+    Live { started_ns: u64, ticks: u16 },
+    /// Hands-free (double-tap R): waiting for the device.
+    HandsFreeOpening { key_was_down: bool },
+    /// Hands-free (double-tap R): recording until tapped again.
+    HandsFreeLive { key_was_down: bool },
+    /// Waiting for key release after stopping hands-free or a microphone failure.
+    Refused,
+}
+
+/// True when `t` is opening or actively recording in hands-free mode.
+@budget(max_heap_allocs: 0)
+pub fn Talk.is_hands_free(t: Talk) -> bool {
+    t is .HandsFreeOpening { .. } || t is .HandsFreeLive { .. }
+}
+
+/// True when `t` currently owns an open or opening microphone.
+@budget(max_heap_allocs: 0)
+pub fn Talk.is_recording(t: Talk) -> bool {
+    t is .Opening { .. } || t is .Live { .. } || t is .HandsFreeOpening { .. } || t is .HandsFreeLive { .. }
+}
+
+/// What one tick of push-to-talk has to do.
+@derive(Copy, Eq)
+pub enum TalkDo {
+    /// Nothing.
+    Rest,
+    /// Open the microphone.
+    Open,
+    /// Start a recording.
+    Start,
+    /// Send what was heard since the last tick.
+    Send,
+    /// Send the rest and close the microphone.
+    Finish,
+    /// Close the microphone without a recording.
+    Drop,
+    /// Close it and tell the player it failed.
+    Fail,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_quick_tap(started_ns: u64, now_ns: u64, ticks: u16) -> bool {
+    let elapsed: u64 = if now_ns > started_ns { now_ns - started_ns } else { 0u64 }
+    if elapsed > 0u64 { elapsed <= TAP_MAX_NS } else { ticks < TAP_MAX_TICKS }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn talk_step_core(mut t: Talk, down: bool, pressed: bool, screen_open: bool, typing: bool, now_ns: u64, mic: u32, allow_tap: bool) -> TalkDo {
+    let (next, act): (Talk, TalkDo) = match t {
+        .Idle => {
+            if screen_open { (.Idle, .Rest) }
+            else if allow_tap && pressed && !down {
+                (.TapWait { until_ns: now_ns + DOUBLE_TAP_WINDOW_NS, ticks: 0u16 }, .Rest)
+            } else if down {
+                (.Opening { started_ns: now_ns, ticks: 1u16 }, .Open)
+            } else {
+                (.Idle, .Rest)
+            }
+        },
+        .TapWait { until_ns, ticks } => {
+            if screen_open {
+                (.Idle, .Rest)
+            } else {
+                let expired: bool = (now_ns > until_ns) || (ticks >= DOUBLE_TAP_TICKS)
+                if (pressed || down) && !expired {
+                    (.HandsFreeOpening { key_was_down: down }, .Open)
+                } else if expired {
+                    if down { (.Opening { started_ns: now_ns, ticks: 1u16 }, .Open) } else { (.Idle, .Rest) }
+                } else {
+                    (.TapWait { until_ns, ticks: ticks + 1u16 }, .Rest)
+                }
+            }
+        },
+        .Opening { started_ns, ticks } => {
+            if !down {
+                if allow_tap && !screen_open && is_quick_tap(started_ns, now_ns, ticks) {
+                    (.TapWait { until_ns: now_ns + DOUBLE_TAP_WINDOW_NS, ticks: 0u16 }, .Drop)
+                } else {
+                    (.Idle, .Drop)
+                }
+            } else if mic == marrow.MIC_LIVE {
+                (.Live { started_ns, ticks: ticks + 1u16 }, .Start)
+            } else if mic == marrow.MIC_FAILED {
+                (.Refused, .Fail)
+            } else {
+                (.Opening { started_ns, ticks: ticks + 1u16 }, .Rest)
+            }
+        },
+        .Live { started_ns, ticks } => {
+            if !down {
+                if allow_tap && !screen_open && is_quick_tap(started_ns, now_ns, ticks) {
+                    (.TapWait { until_ns: now_ns + DOUBLE_TAP_WINDOW_NS, ticks: 0u16 }, .Drop)
+                } else {
+                    (.Idle, .Finish)
+                }
+            } else if mic == marrow.MIC_LIVE {
+                let nt: u16 = if ticks < 65000u16 { ticks + 1u16 } else { ticks }
+                (.Live { started_ns, ticks: nt }, .Send)
+            } else {
+                (.Refused, .Finish)
+            }
+        },
+        .HandsFreeOpening { key_was_down } => {
+            let still_down: bool = key_was_down && down
+            let stop_hit: bool = !key_was_down && !typing && (pressed || down)
+            if stop_hit {
+                (if down { .Refused } else { .Idle }, .Drop)
+            } else if mic == marrow.MIC_LIVE {
+                (.HandsFreeLive { key_was_down: still_down }, .Start)
+            } else if mic == marrow.MIC_FAILED {
+                (if down { .Refused } else { .Idle }, .Fail)
+            } else {
+                (.HandsFreeOpening { key_was_down: still_down }, .Rest)
+            }
+        },
+        .HandsFreeLive { key_was_down } => {
+            if mic != marrow.MIC_LIVE {
+                (if down { .Refused } else { .Idle }, .Finish)
+            } else if key_was_down {
+                (.HandsFreeLive { key_was_down: down }, .Send)
+            } else if !typing && (pressed || down) {
+                (if down { .Refused } else { .Idle }, .Finish)
+            } else {
+                (.HandsFreeLive { key_was_down: false }, .Send)
+            }
+        },
+        .Refused => (if down { .Refused } else { .Idle }, .Rest),
+    }
+    t = next
+    act
+}
+
+/// Moves hold-to-talk one tick. `mic` is `Mic.mic_state`.
+@budget(max_heap_allocs: 0)
+pub fn Talk.step(mut t: Talk, held: bool, mic: u32) -> TalkDo {
+    talk_step_core(mut t, held, false, false, false, 0u64, mic, false)
+}
+
+/// Moves push-to-talk and double-tap hands-free recording one tick.
+@budget(max_heap_allocs: 0)
+pub fn Talk.step_ex(mut t: Talk, down: bool, pressed: bool, screen_open: bool, typing: bool, now_ns: u64, mic: u32) -> TalkDo {
+    talk_step_core(mut t, down, pressed, screen_open, typing, now_ns, mic, true)
+}

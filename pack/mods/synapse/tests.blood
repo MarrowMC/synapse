@@ -1,6 +1,6 @@
 namespace synapse
 
-priv fn type_command(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, text: str) needs { marrow.Core, marrow.Ui, marrow.Net } {
+priv fn type_command(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, text: str) needs { marrow.Core, marrow.Mic, marrow.Save, marrow.Ui, marrow.Net } {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
         st.current_command_text = text.clone()
         st.event_cancelled = false
@@ -227,13 +227,14 @@ test "held speech arrives whole and in order" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn quiet_tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Ui, marrow.Net } { m.tick() }
+priv fn quiet_tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Save, marrow.Ui, marrow.Net } { m.tick() }
 
 test "a tick with keys up and clean config allocates nothing" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
     let m: Synapse = Synapse.new()
     m.cfg_dirty = false
+    m.prefs_loaded = true
     provide { marrow.SimHost(s) } { for _ in 0u32..22u32 { quiet_tick(mut m) } }
     assert m.talk == .Idle && m.selected == 0u64 && m.next_agent() is .None
 }
@@ -456,4 +457,160 @@ test "returning to a saved chunk removes only abandoned Synapse mannequins" {
         })
         on_shutdown()
     }
+}
+
+test "scrollable thread menu loads paginated older and T3 Code threads and switches on click" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let m: Synapse = Synapse.new()
+    provide { marrow.SimHost(s) } {
+        configure(s, "synapse.agent.1", "81|Mira|123")
+        configure(s, "synapse.81.tp", "2")
+        configure(s, "synapse.81.t.0", "1:Main;2:t3:Local agents;3:Shader Lab;4:t3:Builder Pass;5:Sky Grid")
+        configure(s, "synapse.81.t.1", "6:t3:Oldest T3 Thread;7:Lighting;8:Terrain;9:Water;10:Audio")
+        m.sync_agents(true)
+
+        let deck: ThreadDeck = m.contacts[1u64].threads
+        assert deck.items.len() == 10u64
+        assert !deck.items[0u64].is_t3 && deck.items[1u64].is_t3 && deck.items[5u64].is_t3
+        assert deck.items[5u64].title == "Oldest T3 Thread"
+
+        // Initial draw centers active thread #1; then scroll thread list to bottom and click thread #10.
+        let _: UiAction = m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages)
+        marrow.Ui.set_scroll_offset("syn.threads", 120.0f32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            let _ = st.clicks.insert("syn.th.10")
+        })
+        let picked: UiAction = m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages)
+        assert picked is .SwitchThread { id: 10u32 }
+
+        // Scroll back to top and verify older thread #1 is clickable too.
+        marrow.Ui.set_scroll_offset("syn.threads", 0.0f32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            let _ = st.clicks.insert("syn.th.2")
+        })
+        let picked_t3: UiAction = m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages)
+        assert picked_t3 is .SwitchThread { id: 2u32 }
+        on_shutdown()
+    }
+}
+
+test "busy mode setting persists in Save config, toggles in UI, and never drops prompts while busy" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_agent_active(s, true)
+    provide { marrow.SimHost(s) } {
+        configure(s, "synapse.agent.1", "81|Mira|123")
+        type_command(s, "synapses busy steer")
+        assert cancelled(s)
+        assert marrow.Save.cfg_get("busy_mode", "queue") == "interrupt"
+        let cfg_evs: Vec<marrow.SimDevEvent> = marrow.sim_take_dev_events(s)
+        assert cfg_evs.len() == 1u64 && cfg_evs[0u64].payload[0u64] == TAG_CONFIG.to_u8()
+        assert std.bytes.eq(cfg_evs[0u64].payload.view_of()[1u64..], "busy_mode|interrupt")
+
+        // Verify Studio UI toggle switches busy mode and submits messages even while agent is busy.
+        let m: Synapse = Synapse.new()
+        m.tick()
+        assert m.ui.busy_mode == .Interrupt
+        m.ui.status = .Working
+        m.ui.prompt_draft = "steer now"
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            let _ = st.clicks.insert("syn.send_busy")
+        })
+        let sent_busy: UiAction = m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages)
+        assert sent_busy is .SendPrompt { text: "steer now" }
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            let _ = st.clicks.insert("syn.busy_mode")
+        })
+        let toggled: UiAction = m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages)
+        assert toggled is .SetBusyMode { mode: .Queue }
+        on_shutdown()
+    }
+}
+
+test "double-tap R toggles hands-free recording across open menus without misfiring on hold or single tap" {
+    // 1. Single quick tap does not trigger hands-free or send audio.
+    let t: Talk = .Idle
+    let t0: u64 = 1_000_000_000u64
+    assert t.step_ex(true, true, false, false, t0, marrow.MIC_CLOSED) == .Open
+    assert t.step_ex(false, false, false, false, t0 + 100_000_000u64, marrow.MIC_OPENING) == .Drop
+    assert t is .TapWait { .. }
+    assert t.step_ex(false, false, false, false, t0 + 600_000_000u64, marrow.MIC_CLOSED) == .Rest
+    assert t == .Idle
+
+    // 2. Normal hold (>250ms) finishes and returns straight to Idle (never arms TapWait).
+    let h0: u64 = 2_000_000_000u64
+    assert t.step_ex(true, true, false, false, h0, marrow.MIC_CLOSED) == .Open
+    assert t.step_ex(true, false, false, false, h0 + 50_000_000u64, marrow.MIC_LIVE) == .Start
+    assert t.step_ex(true, false, false, false, h0 + 400_000_000u64, marrow.MIC_LIVE) == .Send
+    assert t.step_ex(false, false, false, false, h0 + 450_000_000u64, marrow.MIC_LIVE) == .Finish
+    assert t == .Idle
+
+    // 3. Double-tap R starts hands-free, keeps recording with Inventory open, ignores R while typing, stops on tap R.
+    let d0: u64 = 5_000_000_000u64
+    assert t.step_ex(true, true, false, false, d0, marrow.MIC_CLOSED) == .Open
+    assert t.step_ex(false, false, false, false, d0 + 80_000_000u64, marrow.MIC_OPENING) == .Drop
+    assert t is .TapWait { .. }
+    assert t.step_ex(true, true, false, false, d0 + 200_000_000u64, marrow.MIC_CLOSED) == .Open
+    assert t.is_hands_free()
+    assert t.step_ex(true, false, false, false, d0 + 250_000_000u64, marrow.MIC_LIVE) == .Start
+    // Release R -> stays recording!
+    assert t.step_ex(false, false, false, false, d0 + 300_000_000u64, marrow.MIC_LIVE) == .Send
+    assert t.is_hands_free()
+    // Open Inventory (screen_open=true, typing=false) -> stays recording!
+    assert t.step_ex(false, false, true, false, d0 + 1_000_000_000u64, marrow.MIC_LIVE) == .Send
+    // Pressing R while typing in chat/search (typing=true) does NOT stop hands-free!
+    assert t.step_ex(true, true, true, true, d0 + 1_500_000_000u64, marrow.MIC_LIVE) == .Send
+    // Tap R while Inventory is open (typing=false) -> stops and sends!
+    assert t.step_ex(true, true, true, false, d0 + 2_000_000_000u64, marrow.MIC_LIVE) == .Finish
+    assert t == .Refused
+    assert t.step_ex(false, false, true, false, d0 + 2_050_000_000u64, marrow.MIC_CLOSED) == .Rest
+    assert t == .Idle
+}
+
+test "hands-free and long recordings past 60 seconds emit PCM cleanly with live elapsed timer" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_agent_active(s, true)
+    assert format_duration(65u32) == "1:05"
+    provide { marrow.SimHost(s) } {
+        configure(s, "synapse.agent.1", "81|Mira|123")
+        // Fast double-tap R via key_just_pressed (1st tap at 1.0s, 2nd tap at 1.15s).
+        marrow.sim_set_monotonic_ns(s, 1_000_000_000u64)
+        marrow.sim_set_key(s, TALK_KEY, true)
+        on_client_tick()
+        marrow.sim_set_monotonic_ns(s, 1_080_000_000u64)
+        marrow.sim_set_key(s, TALK_KEY, false)
+        on_client_tick()
+        marrow.sim_set_monotonic_ns(s, 1_180_000_000u64)
+        marrow.sim_set_key(s, TALK_KEY, true)
+        on_client_tick()
+        marrow.sim_set_monotonic_ns(s, 1_230_000_000u64)
+        on_client_tick()
+        marrow.sim_set_key(s, TALK_KEY, false)
+        on_client_tick()
+
+        // Open a GUI screen (Inventory) and keep recording past 65 seconds!
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.gui_screen_open = true
+        })
+        let sample: [i16; 16] = [100i16; 16]
+        marrow.sim_mic_push_pcm(s, sample)
+        marrow.sim_set_monotonic_ns(s, 66_230_000_000u64)
+        on_client_tick()
+        // HUD plate still renders cleanly while recording with Inventory open.
+        on_hud_2d()
+        // Push more PCM past the 60s mark and tap R to stop and send.
+        marrow.sim_mic_push_pcm(s, sample)
+        marrow.sim_set_key(s, TALK_KEY, true)
+        marrow.sim_set_monotonic_ns(s, 66_300_000_000u64)
+        on_client_tick()
+        assert marrow.Mic.mic_state() == marrow.MIC_CLOSED
+        on_shutdown()
+    }
+    let evs: Vec<marrow.SimDevEvent> = marrow.sim_take_dev_events(s)
+    assert evs.len() >= 4u64
+    assert std.bytes.eq(evs[0u64].payload.view_of(), "\x04")
+    assert std.bytes.eq(evs[evs.len() - 1u64].payload.view_of(), "\x051")
 }

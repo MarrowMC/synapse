@@ -19,6 +19,45 @@ pub const TAG_THREAD_SWITCH: u32 = 7u32
 pub const TAG_STAGE_OP: u32 = 8u32
 /// Message kind for builder operation (`preset|spec|undo|...`).
 pub const TAG_BUILD_OP: u32 = 9u32
+/// Message kind for client configuration sync (`busy_mode|queue` or `busy_mode|interrupt`).
+pub const TAG_CONFIG: u32 = 10u32
+
+/// How new messages are handled while an agent is busy.
+@derive(Copy, Eq)
+pub enum BusyMode {
+    /// Wait for the current turn to finish and run queued messages in order.
+    Queue,
+    /// Interrupt and steer the active turn with the new message.
+    Interrupt,
+}
+
+/// Config value string for `BusyMode`.
+pub fn BusyMode.key(m: BusyMode) -> str {
+    match m {
+        .Queue => "queue",
+        .Interrupt => "interrupt",
+    }
+}
+
+/// Short UI label for `BusyMode`.
+pub fn BusyMode.label(m: BusyMode) -> str {
+    match m {
+        .Queue => "Queue",
+        .Interrupt => "Steer",
+    }
+}
+
+/// Parses a `BusyMode` from config or command text.
+pub fn BusyMode.parse(raw: str) -> Option<BusyMode> {
+    let t: str = raw.trim()
+    if t == "" { return .None }
+    if t == "queue" || t == "q" || t == "wait" { return .Some(.Queue) }
+    if t == "interrupt" || t == "steer" || t == "i" || t == "s" { return .Some(.Interrupt) }
+    let s: str = ascii_lower(t)
+    if s == "queue" || s == "q" || s == "wait" { return .Some(.Queue) }
+    if s == "interrupt" || s == "steer" || s == "i" || s == "s" { return .Some(.Interrupt) }
+    .None
+}
 
 /// Net channel for client-to-server stage and builder commands.
 pub const NET_C2S_OP: u64 = 0x5359_4E31_0000_0001u64
@@ -41,6 +80,8 @@ pub enum Command {
     Status
     /// Stop what is running.
     Cancel
+    /// Show or set busy behavior (`queue` or `interrupt`/`steer`).
+    BusySetting { mode: str }
     /// Send a prompt on the active thread.
     Prompt { text: str }
     /// Switch to thread `id` and send a prompt in one command (`/synapses #2 ...`).
@@ -133,6 +174,7 @@ pub fn parse_command(raw: str) -> Option<Command> {
         if sub == "hud" { return .Some(.ToggleHud) }
         if sub == "status" { return .Some(.Status) }
         if sub == "cancel" || sub == "stop" { return .Some(.Cancel) }
+        if sub == "busy" { return .Some(.BusySetting { mode: "" }) }
         if sub == "agents" { return .Some(.AgentList) }
         if sub == "threads" { return .Some(.ThreadList) }
         if sub == "history" || sub == "log" || sub == "chat" { return .Some(.ThreadHistory) }
@@ -147,6 +189,7 @@ pub fn parse_command(raw: str) -> Option<Command> {
         }
     }
     if sub == "new" { return .Some(.ThreadNew { title: tail }) }
+    if sub == "busy" { return .Some(.BusySetting { mode: tail }) }
     if sub == "thread" {
         if tail == "" || tail == "list" { return .Some(.ThreadList) }
         let (tsub, ttail): (str, str) = split_word(tail)

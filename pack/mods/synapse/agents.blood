@@ -91,9 +91,12 @@ pub fn Synapse.select_agent(mut m: Synapse, slot: u64) needs { marrow.Core } {
         m.selected = slot
     }
     let pid: u32 = m.contacts[slot].presence.pid()
-    m.ui.status = .Idle
-    m.ui.elapsed_s = 0u32
-    if pid != 0u32 { m.ui.sync_status(marrow.Core.cfg_get_str("synapse.${pid}.status", "")) }
+    if !m.talk.is_recording() {
+        m.ui.status = .Idle
+        m.ui.elapsed_s = 0u32
+        m.ui.queued_count = 0u32
+        if pid != 0u32 { m.ui.sync_status(marrow.Core.cfg_get_str("synapse.${pid}.status", "")) }
+    }
 }
 
 /// Look up an exact name or a one-based slot. Ambiguous names never send a prompt.
@@ -160,15 +163,27 @@ pub fn Synapse.sync_agents(mut m: Synapse, dirty: bool) needs { marrow.Core, mar
             m.contacts[i].draft = ""
             if pid != 0u32 {
                 chat("§a[synapses] §f${m.contacts[i].presence.label()} joined. §7Right-click or use /synapses @${i}")
+                if m.ui.busy_mode != .Queue {
+                    let _: bool = emit_to(pid, TAG_CONFIG, "busy_mode|${m.ui.busy_mode.key()}", true)
+                }
             }
         }
         if pid == 0u32 { continue }
         if first == 0u64 { first = i }
         if dirty {
-            m.contacts[i].threads.sync_list(marrow.Core.cfg_get_str("synapse.${pid}.threads", ""))
+            let pages_raw: str = marrow.Core.cfg_get_str("synapse.${pid}.tp", "")
+            let pages: u32 = parse_u32_ascii(pages_raw) ?? 0u32
+            if pages > 0u32 {
+                let cap: u32 = std.num.min(pages, 32u32)
+                for p in 0u32..cap {
+                    m.contacts[i].threads.sync_list(marrow.Core.cfg_get_str("synapse.${pid}.t.${p}", ""))
+                }
+            } else {
+                m.contacts[i].threads.sync_list(marrow.Core.cfg_get_str("synapse.${pid}.threads", ""))
+            }
             m.contacts[i].threads.sync_reply(marrow.Core.cfg_get_str("synapse.${pid}.reply", ""))
         }
     }
     if !any_before && first != 0u64 { m.select_agent(first) }
-    else if dirty && m.selected != 0u64 && m.talk == .Idle { m.select_agent(m.selected) }
+    else if dirty && m.selected != 0u64 && !m.talk.is_recording() { m.select_agent(m.selected) }
 }

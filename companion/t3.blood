@@ -1,0 +1,123 @@
+/// Read-only discovery of active T3 Code threads from the local T3 Code state database.
+namespace synapsed
+
+/// One top-level T3 Code thread discovered locally.
+pub struct T3Thread {
+    /// T3 Code thread identifier.
+    pub id: str
+    /// Display title.
+    pub title: str
+    /// Project workspace root reported by T3 Code (may be empty).
+    pub workspace_root: str
+    /// Thread worktree path reported by T3 Code (may be empty).
+    pub worktree_path: str
+}
+
+priv const T3_QUERY: str = "PRAGMA busy_timeout=150; SELECT t.thread_id, replace(replace(replace(t.title, char(9), ' '), char(10), ' '), char(13), ' '), COALESCE(p.workspace_root, ''), COALESCE(CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.worktreePath') ELSE '' END, '') FROM orchestration_v2_projection_threads t LEFT JOIN projection_projects p ON p.project_id = t.project_id WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND (NOT json_valid(t.payload_json) OR (COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent' AND COALESCE(json_extract(t.payload_json, '$.lineage.sideChat'), 0) != 1 AND COALESCE(json_extract(t.payload_json, '$.lineage.workflowStep'), 0) != 1 AND json_type(t.payload_json, '$.delegatedFrom') IS NULL)) ORDER BY t.updated_at DESC LIMIT 64;"
+
+priv const T3_POLL_LIMIT_NS: u64 = 500_000_000u64
+
+priv fn norm_path(raw: str) -> str {
+    let t: str = raw.trim()
+    if t == "" { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(t.len())
+    for i in 0u64..t.len() {
+        let b: u8 = t.byte(i)
+        out.push_byte(if b == '\\' { '/' } else { b })
+    }
+    let s: str = out.into_str_lossy()
+    let end: u64 = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == '/' { end -= 1u64 }
+    s[0u64..end].clone()
+}
+
+priv fn path_matches(mod_norm: str, candidate: str) -> bool {
+    let c: str = norm_path(candidate)
+    if mod_norm == "" || c == "" { return false }
+    if mod_norm == c { return true }
+    if mod_norm.starts_with(c) && mod_norm.len() > c.len() && mod_norm.byte(c.len()) == '/' { return true }
+    if c.starts_with(mod_norm) && c.len() > mod_norm.len() && c.byte(mod_norm.len()) == '/' { return true }
+    false
+}
+
+/// Parses tab-separated sqlite3 output rows into `T3Thread` items, prioritizing threads
+/// whose project workspace or worktree matches `mod_dir`.
+pub fn parse_t3_rows(raw: str, mod_dir: str) -> Vec<T3Thread> {
+    let mod_norm: str = norm_path(mod_dir)
+    let matched: Vec<T3Thread> = Vec.new<T3Thread>()
+    let other: Vec<T3Thread> = Vec.new<T3Thread>()
+    let lines: Vec<str> = raw.split("\n")
+    for i in 0u64..lines.len() {
+        let line: str = lines[i].trim()
+        if line == "" { continue }
+        let cols: Vec<str> = line.split("\t")
+        if cols.len() < 2u64 { continue }
+        let id: str = cols[0u64].trim()
+        let title: str = cols[1u64].trim()
+        if id == "" || title == "" { continue }
+        let ws: str = if cols.len() >= 3u64 { cols[2u64].trim() } else { "" }
+        let wt: str = if cols.len() >= 4u64 { cols[3u64].trim() } else { "" }
+        let item: T3Thread = T3Thread { id, title, workspace_root: ws.clone(), worktree_path: wt.clone() }
+        if path_matches(mod_norm, ws) || path_matches(mod_norm, wt) {
+            matched.push(move item)
+        } else {
+            other.push(move item)
+        }
+    }
+    for i in 0u64..other.len() {
+        matched.push(T3Thread {
+            id: other[i].id.clone(),
+            title: other[i].title.clone(),
+            workspace_root: other[i].workspace_root.clone(),
+            worktree_path: other[i].worktree_path.clone(),
+        })
+    }
+    matched
+}
+
+priv fn env_nonempty(key: str) -> Option<str> needs { std.sys.Env } {
+    let v: str = std.sys.Env.var(key) ?? ""
+    if v.trim() == "" { .None } else { .Some(v.trim()) }
+}
+
+/// Returns the local T3 Code sqlite database path if present on disk.
+pub fn t3_db_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let base: str = match env_nonempty("T3CODE_HOME") {
+        .Some(dir) => dir,
+        .None => {
+            let home: str = match env_nonempty("HOME") {
+                .Some(h) => h,
+                .None => match env_nonempty("USERPROFILE") {
+                    .Some(u) => u,
+                    .None => return .None,
+                },
+            }
+            std.path.join(home, ".t3")
+        },
+    }
+    let db: str = std.path.join(std.path.join(base, "userdata"), "statev2.sqlite")
+    let ok: bool = try { std.sys.Fs.exists(db)? } catch { std.sys.IoError { .. } => false }
+    if ok { .Some(db) } else { .None }
+}
+
+/// Queries active T3 Code threads from the local read-only sqlite database when available.
+pub fn load_t3_threads(mod_dir: str) -> Vec<T3Thread> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(db) = t3_db_path() else { return Vec.new<T3Thread>() }
+    let argv: Vec<str> = ["sqlite3", "-readonly", "-noheader", "-separator", "\t", db, T3_QUERY]
+    let .Ok { value: c } = Child.start(argv, "", "", true) else { return Vec.new<T3Thread>() }
+    let deadline: u64 = std.sys.Clock.now() + T3_POLL_LIMIT_NS
+    let exited: Option<std.sys.Exit> = .None
+    while std.sys.Clock.now() < deadline {
+        exited = c.poll()
+        if exited is .Some(_) { break }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    let raw: str = if exited is .Some(.Code { code: 0u8 }) {
+        std.text.from_utf8_lossy(c.out.view_of())
+    } else {
+        ""
+    }
+    c.stop()
+    if raw == "" { return Vec.new<T3Thread>() }
+    parse_t3_rows(raw, mod_dir)
+}

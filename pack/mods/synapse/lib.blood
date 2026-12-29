@@ -1,14 +1,10 @@
 /// Talk to local coding agents in Minecraft and manage workspace stages and builds.
 namespace synapse
 
-/// Held to talk (push-to-talk).
-pub const TALK_KEY: u32 = marrow.KEY_R
 /// Pressed to toggle Synapse Studio.
 pub const STUDIO_KEY: u32 = marrow.KEY_J
-/// Samples moved per microphone read. A tick brings 2400.
-pub const CHUNK: u64 = 4800u64
 
-priv const USAGE: str = "§7[synapses] §f/synapses§7 (open UI), §f/synapses [@name] <prompt>§7, §fagents§7, §f#<id> <prompt>§7, §fnew [title]§7, §fthread <id>§7, §fhistory§7, §fstage new|tp|reset|clear§7, §fbuild <preset|undo>§7, §f[J]§7 UI, hold §f[R]§7 talk"
+priv const USAGE: str = "§7[synapses] §f/synapses§7 (open UI), §f/synapses [@name] <prompt>§7, §fagents§7, §f#<id> <prompt>§7, §fnew [title]§7, §fthread <id>§7, §fbusy queue|steer§7, §fhistory§7, §fstage new|tp|reset|clear§7, §fbuild <preset|undo>§7, §f[J]§7 UI, hold or double-tap §f[R]§7 talk"
 /// Message shown when the local player has no selected listener.
 pub const NO_LISTENER: str = "§7[synapses] Start synapsed or ask an MCP agent to listen, then use /synapses agents."
 priv const NO_AGENT: str = "§c[synapses] start the game with -Dmarrow.agent=true to talk to synapsed"
@@ -17,54 +13,6 @@ priv const NO_MIC: str = "§c[synapses] the microphone could not be opened"
 // Separate state domains for client and server inside one `.Both` mod.
 priv const DOMAIN_CLIENT: u32 = 1u32
 priv const DOMAIN_SERVER: u32 = 2u32
-
-/// Where push-to-talk is.
-@derive(Copy, Eq)
-pub enum Talk {
-    /// Key up, microphone closed.
-    Idle,
-    /// Key down, waiting for the device.
-    Opening,
-    /// Recording.
-    Live,
-    /// The microphone failed. Waits for the key to come up before trying again.
-    Refused,
-}
-
-/// What one tick of push-to-talk has to do.
-@derive(Copy, Eq)
-pub enum TalkDo {
-    /// Nothing.
-    Rest,
-    /// Open the microphone.
-    Open,
-    /// Start a recording.
-    Start,
-    /// Send what was heard since the last tick.
-    Send,
-    /// Send the rest and close the microphone.
-    Finish,
-    /// Close the microphone without a recording.
-    Drop,
-    /// Close it and tell the player it failed.
-    Fail,
-}
-
-/// Moves push-to-talk one tick. `mic` is `Mic.mic_state`.
-@budget(max_heap_allocs: 0)
-pub fn Talk.step(mut t: Talk, held: bool, mic: u32) -> TalkDo {
-    let (next, act): (Talk, TalkDo) = match t {
-        .Idle => if held { (.Opening, .Open) } else { (.Idle, .Rest) },
-        .Opening => if !held { (.Idle, .Drop) }
-            else if mic == marrow.MIC_LIVE { (.Live, .Start) }
-            else if mic == marrow.MIC_FAILED { (.Refused, .Fail) }
-            else { (.Opening, .Rest) },
-        .Live => if held && mic == marrow.MIC_LIVE { (.Live, .Send) } else { (if held { .Refused } else { .Idle }, .Finish) },
-        .Refused => (if held { .Refused } else { .Idle }, .Rest),
-    }
-    t = next
-    act
-}
 
 /// Everything the client half keeps between ticks and frames.
 pub struct Synapse {
@@ -77,6 +25,9 @@ pub struct Synapse {
     priv until_check: u8
     priv voice_pid: u32
     priv voice_thread: u32
+    priv voice_started_ns: u64
+    priv voice_ticks: u32
+    priv prefs_loaded: bool
     /// Client-mirrored workspace stages.
     pub stages: StageDeck
     /// Echo Studio UI and HUD dock.
@@ -97,44 +48,15 @@ pub fn Synapse.new() -> Synapse {
         until_check: 20u8,
         voice_pid: 0u32,
         voice_thread: 0u32,
+        voice_started_ns: 0u64,
+        voice_ticks: 0u32,
+        prefs_loaded: false,
         stages: StageDeck.new(),
         ui: StudioUi.new(),
         cfg_dirty: true,
         pcm: [0i16; 4800],
         raw: [0u8; 9601],
         rx_buf: [0u8; 1024],
-    }
-}
-
-/// Server-side state for workspace stages and the dedicated mega-structure builder.
-pub struct ServerState {
-    /// Local agents and their in-world mannequins.
-    pub npcs: Vec<Npc>
-    /// Read fresh companion leases during the next server tick.
-    pub agents_dirty: bool
-    priv swept_at: Option<(i32, marrow.Vec3d)>
-    /// Authoritative workspace stages.
-    pub stages: StageDeck
-    /// Chunked mega-structure builder engine.
-    pub builder: BuildEngine
-    /// Player ID that initiated the active build (for progress notifications).
-    pub notify_player: u32
-    /// Tick counter used to throttle progress sync packets.
-    pub tick_count: u64
-    priv rx_buf: [u8; 4096]
-}
-
-/// Server state at rest.
-pub fn ServerState.new() -> ServerState {
-    ServerState {
-        npcs: npcs_new(),
-        agents_dirty: true,
-        swept_at: .None,
-        stages: StageDeck.new(),
-        builder: BuildEngine.new(),
-        notify_player: marrow.LOCAL_PLAYER_ID,
-        tick_count: 0u64,
-        rx_buf: [0u8; 4096],
     }
 }
 
@@ -231,9 +153,36 @@ priv fn sync_studio_screen(mut ui: StudioUi) needs { marrow.Ui } {
     }
 }
 
-priv fn Synapse.pull_config(mut m: Synapse) needs { marrow.Core, marrow.Ui } {
+priv fn Synapse.load_prefs(mut m: Synapse) needs { marrow.Save } {
+    if m.prefs_loaded { return }
+    m.prefs_loaded = true
+    let raw: str = marrow.Save.cfg_get("busy_mode", "queue")
+    if BusyMode.parse(raw) is .Some(mode) { m.ui.busy_mode = mode }
+}
+
+priv fn Synapse.set_busy_mode(mut m: Synapse, mode: BusyMode) needs { marrow.Core, marrow.Save, marrow.Ui } {
+    m.prefs_loaded = true
+    m.ui.busy_mode = mode
+    marrow.Save.cfg_set("busy_mode", mode.key())
+    let _: bool = marrow.Save.cfg_flush()
+    let payload: str = "busy_mode|${mode.key()}"
+    for i in 1u64..m.contacts.len() {
+        let pid: u32 = m.contacts[i].presence.pid()
+        if pid != 0u32 { let _: bool = emit_to(pid, TAG_CONFIG, payload, true) }
+    }
+    let desc: str = match mode {
+        .Queue => "Queue (messages wait for next turn)",
+        .Interrupt => "Interrupt / Steer (new messages steer active turn)",
+    }
+    chat("§a[synapses] §fbusy mode: §b${desc}")
+}
+
+priv fn Synapse.pull_config(mut m: Synapse) needs { marrow.Core, marrow.Save, marrow.Ui } {
     if !m.cfg_dirty { return }
     m.cfg_dirty = false
+    if !m.prefs_loaded { m.load_prefs() }
+    let raw_mode: str = marrow.Core.cfg_get_str("synapse.busy_mode", "")
+    if BusyMode.parse(raw_mode) is .Some(mode) { m.ui.busy_mode = mode }
     m.sync_agents(true)
     let stg: str = marrow.Core.cfg_get_str("synapse.stages", "")
     if stg != "" { m.stages.sync_list(stg) }
@@ -259,11 +208,42 @@ priv fn Synapse.send_prompt(mut m: Synapse, text: str) needs { marrow.Core, marr
     let tid: u32 = m.contacts[m.selected].threads.active_id
     m.contacts[m.selected].threads.push_msg(tid, .Player, text)
     let title: str = m.contacts[m.selected].threads.active_title()
-    chat("§7[@${m.contacts[m.selected].presence.label()} #${tid} ${title}] §fyou: §7${text}")
-    if m.emit_agent(TAG_PROMPT, "${tid}|${text}", false) {
-        m.ui.status = .Working
-        m.ui.elapsed_s = 0u32
+    let was_busy: bool = m.ui.status == .Working || m.ui.status == .Hearing
+    let tag_note: str = if was_busy {
+        match m.ui.busy_mode {
+            .Queue => " §e(queued)",
+            .Interrupt => " §e(steering)",
+        }
+    } else {
+        ""
     }
+    chat("§7[@${m.contacts[m.selected].presence.label()} #${tid} ${title}] §fyou: §7${text}${tag_note}")
+    if m.emit_agent(TAG_PROMPT, "${tid}|${text}", false) {
+        if was_busy {
+            match m.ui.busy_mode {
+                .Queue => { m.ui.queued_count += 1u32 },
+                .Interrupt => { m.ui.elapsed_s = 0u32 },
+            }
+        } else {
+            m.ui.status = .Working
+            m.ui.elapsed_s = 0u32
+        }
+    }
+}
+
+priv fn Synapse.cancel_active(mut m: Synapse) needs { marrow.Core, marrow.Mic, marrow.Ui } {
+    if m.talk.is_recording() {
+        marrow.Mic.mic_close()
+        m.talk = .Idle
+        m.voice_ticks = 0u32
+        m.ui.status = .Idle
+        m.ui.elapsed_s = 0u32
+        bar("§7[synapses] recording cancelled")
+        return
+    }
+    m.ui.status = .Idle
+    m.ui.queued_count = 0u32
+    let _: bool = m.emit_agent(TAG_CANCEL, "", false)
 }
 
 priv fn Synapse.show_thread_history(m: Synapse, max_lines: u64) needs { marrow.Ui } {
@@ -407,9 +387,10 @@ priv fn Synapse.drain_s2c(mut m: Synapse) needs { marrow.Core, marrow.Net, marro
     }
 }
 
-/// Runs one tick of push-to-talk, Studio hotkey check, config sync, and server sync.
-pub fn Synapse.tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Ui, marrow.Net } {
+/// Runs one tick of push-to-talk, double-tap hands-free, Studio hotkey check, config sync, and server sync.
+pub fn Synapse.tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Save, marrow.Ui, marrow.Net } {
     let down: bool = marrow.Input.key_down(TALK_KEY)
+    let pressed: bool = marrow.Input.key_just_pressed(TALK_KEY)
     let open_hit: bool = marrow.Input.key_just_pressed(STUDIO_KEY)
     if m.until_check == 0u8 {
         if !m.cfg_dirty { m.sync_agents(false) }
@@ -426,42 +407,94 @@ pub fn Synapse.tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mi
     }
     if m.ui.open && !owns_studio(m.ui) {
         m.ui.open = false
+        m.ui.prompt_focused = false
         sync_studio_screen(mut m.ui)
     }
 
-    if !down && m.talk == .Idle { return }
-    let held: bool = down && (m.talk != .Idle || !marrow.Ui.gui_screen_open())
-    match m.talk.step(held, marrow.Mic.mic_state()) {
+    if !down && !pressed && m.talk == .Idle { return }
+    let screen_open: bool = marrow.Ui.gui_screen_open()
+    let typing: bool = if m.talk.is_hands_free() && (pressed || down) {
+        let menu_text: bool = match marrow.Ui.menu_screen_info() {
+            .Some(mi) => marrow.menu_screen_text_focused(mi),
+            .None => false,
+        }
+        marrow.Input.chat_input().is_some() || (m.ui.open && m.ui.prompt_focused) || menu_text
+    } else {
+        false
+    }
+    let now_ns: u64 = marrow.Core.monotonic_ns()
+    match m.talk.step_ex(down, pressed, screen_open, typing, now_ns, marrow.Mic.mic_state()) {
         .Rest => {},
         .Open => {
             m.voice_pid = m.contacts[m.selected].presence.pid()
             m.voice_thread = m.contacts[m.selected].threads.active_id
             if m.voice_pid == 0u32 {
-                m.talk = .Refused
+                m.talk = if down { .Refused } else { .Idle }
                 chat(NO_LISTENER)
             } else if !marrow.Mic.mic_open("") {
-                m.talk = .Refused
+                m.talk = if down { .Refused } else { .Idle }
                 chat(NO_MIC)
             }
         },
         .Start => if emit_to(m.voice_pid, TAG_VOICE, "", true) {
-            if m.voice_pid == m.contacts[m.selected].presence.pid() { m.ui.status = .Listening }
-            bar("§b[synapses] listening")
+            m.voice_started_ns = now_ns
+            m.voice_ticks = 0u32
+            if m.voice_pid == m.contacts[m.selected].presence.pid() {
+                m.ui.status = if m.talk.is_hands_free() { .HandsFree } else { .Listening }
+                m.ui.elapsed_s = 0u32
+            }
+            if m.talk.is_hands_free() {
+                bar("§b[synapses] hands-free ON · tap R to send")
+            } else {
+                bar("§b[synapses] recording")
+            }
         } else {
             marrow.Mic.mic_close()
-            m.talk = .Refused
+            m.talk = if down { .Refused } else { .Idle }
             chat(NO_AGENT)
         },
-        .Send => while m.pump() {},
+        .Send => {
+            while m.pump() {}
+            m.voice_ticks += 1u32
+            let elapsed_s: u32 = if now_ns > m.voice_started_ns {
+                ((now_ns - m.voice_started_ns) / 1_000_000_000u64).to_u32()
+            } else {
+                m.voice_ticks / 20u32
+            }
+            if m.voice_pid == m.contacts[m.selected].presence.pid() {
+                m.ui.elapsed_s = elapsed_s
+            }
+            if (m.voice_ticks % 40u32) == 0u32 {
+                if m.talk.is_hands_free() {
+                    bar("§b[synapses] hands-free ${format_duration(elapsed_s)} · tap R to send")
+                } else {
+                    bar("§b[synapses] recording ${format_duration(elapsed_s)}")
+                }
+            }
+        },
         .Finish => {
             while m.pump() {}
             marrow.Mic.mic_close()
-            if m.voice_pid == m.contacts[m.selected].presence.pid() { m.ui.status = .Hearing }
+            m.voice_ticks = 0u32
+            if m.voice_pid == m.contacts[m.selected].presence.pid() {
+                m.ui.status = .Hearing
+                m.ui.elapsed_s = 0u32
+            }
             let _: bool = emit_to(m.voice_pid, TAG_VOICE_END, "${m.voice_thread}", false)
         },
-        .Drop => marrow.Mic.mic_close(),
+        .Drop => {
+            marrow.Mic.mic_close()
+            m.voice_ticks = 0u32
+            if m.ui.status == .Listening || m.ui.status == .HandsFree {
+                m.ui.status = .Idle
+                m.ui.elapsed_s = 0u32
+                let pid: u32 = m.contacts[m.selected].presence.pid()
+                if pid != 0u32 { m.ui.sync_status(marrow.Core.cfg_get_str("synapse.${pid}.status", "")) }
+            }
+        },
         .Fail => {
             marrow.Mic.mic_close()
+            m.voice_ticks = 0u32
             chat(NO_MIC)
         },
     }
@@ -474,7 +507,7 @@ priv fn Synapse.open_chat(mut m: Synapse) needs { marrow.Ui } {
 }
 
 /// Intercepts `/synapses` (and kept aliases `/synapse`, `/syn`) on the client.
-pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.Net } {
+pub fn on_client_command() needs { marrow.Core, marrow.Mic, marrow.Save, marrow.Ui, marrow.Net } {
     let .Some(cmd) = parse_command(marrow.Core.command_text()) else { return }
     marrow.Core.cancel_event()
     with_client_state(|mut m: Synapse| {
@@ -497,12 +530,18 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.Net } {
             },
             .Status => {
                 let st_name: str = match m.stages.active() { .Some(s) => s.name, .None => "overworld" }
-                chat("§a[${m.contacts[m.selected].presence.label()}] §fthread #${m.contacts[m.selected].threads.active_id} (${m.contacts[m.selected].threads.active_title()}) | stage: ${st_name} | ${status_label(m.ui.status, m.ui.elapsed_s)}")
+                chat("§a[${m.contacts[m.selected].presence.label()}] §fthread #${m.contacts[m.selected].threads.active_id} (${m.contacts[m.selected].threads.active_title()}) | busy: ${m.ui.busy_mode.label()} | stage: ${st_name} | ${status_label(m.ui.status, m.ui.elapsed_s, m.ui.queued_count)}")
                 let _: bool = m.emit_agent(TAG_STATUS, "", true)
             },
-            .Cancel => {
-                m.ui.status = .Idle
-                let _: bool = m.emit_agent(TAG_CANCEL, "", false)
+            .Cancel => m.cancel_active(),
+            .BusySetting { mode } => {
+                if mode.trim() == "" {
+                    chat("§a[synapses] §fbusy mode is §b${m.ui.busy_mode.label()}§f. Use §f/synapses busy queue§f or §f/synapses busy steer")
+                } else if BusyMode.parse(mode) is .Some(parsed) {
+                    m.set_busy_mode(parsed)
+                } else {
+                    chat("§c[synapses] unknown busy mode '${mode}'. Use queue or steer (interrupt).")
+                }
             },
             .Prompt { text } => m.send_prompt(text),
             .PromptThread { id, text } => {
@@ -571,8 +610,8 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.Net } {
     })
 }
 
-/// Push-to-talk, Studio hotkey (`J`), and state sync.
-pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Ui, marrow.Net } {
+/// Push-to-talk, double-tap hands-free, Studio hotkey (`J`), and state sync.
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Save, marrow.Ui, marrow.Net } {
     with_client_state(|mut m: Synapse| { m.tick() })
 }
 
@@ -582,24 +621,27 @@ pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui } {
         if !m.ui.open { return }
         if !owns_studio(m.ui) {
             m.ui.open = false
+            m.ui.prompt_focused = false
             sync_studio_screen(mut m.ui)
             return
         }
         if marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
             marrow.Core.cancel_event()
             m.ui.open = false
+            m.ui.prompt_focused = false
             sync_studio_screen(mut m.ui)
         }
     })
 }
 
 /// Renders either the right-docked spatial Synapse Workbench or the minimalist Echo HUD dock.
-pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.WorldRead, marrow.Net } {
+pub fn on_hud_2d() needs { marrow.Core, marrow.Mic, marrow.Save, marrow.Ui, marrow.WorldRead, marrow.Net } {
     with_client_state(|mut m: Synapse| {
         m.pull_config()
         if m.ui.open {
             if !owns_studio(m.ui) {
                 m.ui.open = false
+                m.ui.prompt_focused = false
                 sync_studio_screen(mut m.ui)
                 return
             }
@@ -607,15 +649,14 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.WorldRead, marrow.Net 
                 .None => {},
                 .Close => {
                     m.ui.open = false
+                    m.ui.prompt_focused = false
                     sync_studio_screen(mut m.ui)
                 },
                 .ToggleHud => { m.ui.hud_visible = !m.ui.hud_visible },
                 .SwitchAgent { slot } => m.select_agent(slot),
                 .SendPrompt { text } => m.send_prompt(text),
-                .CancelJob => {
-                    m.ui.status = .Idle
-                    let _: bool = m.emit_agent(TAG_CANCEL, "", false)
-                },
+                .CancelJob => m.cancel_active(),
+                .SetBusyMode { mode } => m.set_busy_mode(mode),
                 .NewThread { title } => m.create_thread(title),
                 .SwitchThread { id } => m.switch_thread(id),
                 .NewStage { preset } => {
@@ -641,7 +682,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.WorldRead, marrow.Net 
                 },
                 .BuildUndo => m.build_undo(),
             }
-        } else if !marrow.Ui.gui_screen_open() {
+        } else if !marrow.Ui.gui_screen_open() || m.talk.is_recording() {
             m.ui.draw_hud_dock(m.contacts[m.selected], m.stages)
         }
     })

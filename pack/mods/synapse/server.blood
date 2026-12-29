@@ -1,6 +1,38 @@
 /// Shared dispatch for player and agent stage and builder requests.
 namespace synapse
 
+/// Server-side state for workspace stages and the dedicated mega-structure builder.
+pub struct ServerState {
+    /// Local agents and their in-world mannequins.
+    pub npcs: Vec<Npc>
+    /// Read fresh companion leases during the next server tick.
+    pub agents_dirty: bool
+    priv swept_at: Option<(i32, marrow.Vec3d)>
+    /// Authoritative workspace stages.
+    pub stages: StageDeck
+    /// Chunked mega-structure builder engine.
+    pub builder: BuildEngine
+    /// Player ID that initiated the active build (for progress notifications).
+    pub notify_player: u32
+    /// Tick counter used to throttle progress sync packets.
+    pub tick_count: u64
+    priv rx_buf: [u8; 4096]
+}
+
+/// Server state at rest.
+pub fn ServerState.new() -> ServerState {
+    ServerState {
+        npcs: npcs_new(),
+        agents_dirty: true,
+        swept_at: .None,
+        stages: StageDeck.new(),
+        builder: BuildEngine.new(),
+        notify_player: marrow.LOCAL_PLAYER_ID,
+        tick_count: 0u64,
+        rx_buf: [0u8; 4096],
+    }
+}
+
 priv fn encode_stages_sync(stages: StageDeck) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str("stages|")

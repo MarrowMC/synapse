@@ -37,10 +37,12 @@ pub const TAG_THREAD_SWITCH: u32 = 7u32
 pub const TAG_STAGE_OP: u32 = 8u32
 /// `synapse.TAG_BUILD_OP`.
 pub const TAG_BUILD_OP: u32 = 9u32
+/// `synapse.TAG_CONFIG`.
+pub const TAG_CONFIG: u32 = 10u32
 
-// Large enough for `PAGE` full voice events in base64.
-priv const MOST_REPLY: u64 = 1_048_576u64
-priv const PAGE: u64 = 64u64
+// Large enough for `PAGE` full voice events in base64 without truncating responses.
+priv const MOST_REPLY: u64 = 2_097_152u64
+priv const PAGE: u64 = 32u64
 
 /// Reads `control.json`.
 pub fn parse_control(raw: str) -> Option<Game> {
@@ -168,10 +170,10 @@ priv fn Game.ask(g: Game, method: str, path: str, body: str) -> Option<str> need
     .Some(raw[split + 4u64..].clone())
 }
 
-/// Wraps 48 kHz mono `i16` bytes in a WAV file.
-pub fn wav(pcm: [u8]) -> Vec<u8> {
-    let n: u32 = pcm.len().to_u32()
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pcm.len() + 44u64)
+/// Builds a 44-byte RIFF/WAVE header for 48 kHz mono 16-bit PCM with `data_bytes` payload bytes.
+pub fn wav_header(data_bytes: u64) -> [u8; 44] {
+    let n: u32 = if data_bytes > 0xFFFF_FFD0u64 { 0xFFFF_FFD0u32 } else { data_bytes.to_u32() }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(44u64)
     b.push_str("RIFF")
     b.push_u32_le(n + 36u32)
     b.push_str("WAVEfmt ")
@@ -184,6 +186,145 @@ pub fn wav(pcm: [u8]) -> Vec<u8> {
     b.push_u16_le(16u16)
     b.push_str("data")
     b.push_u32_le(n)
-    b.push_bytes(pcm)
-    b.into_vec()
+    let out: [u8; 44] = [0u8; 44]
+    let src: [u8] = b.view_of()
+    for i in 0u64..44u64 { out[i] = src[i] }
+    out
+}
+
+/// Streams incoming 48 kHz mono `i16` PCM directly to a WAV file on disk in O(1) memory,
+/// with no recording duration cap.
+pub struct WavRecorder {
+    priv path: str
+    priv fd: Option<std.os.Fd>
+    priv data_bytes: u64
+    priv err: str
+}
+
+/// Starts with no active recording file.
+pub fn WavRecorder.new() -> WavRecorder {
+    WavRecorder { path: "", fd: .None, data_bytes: 0u64, err: "" }
+}
+
+priv fn put_fd(mut slot: Option<std.os.Fd>, move fd: std.os.Fd) needs { std.sys.Fs } {
+    if std.mem.replace<Option<std.os.Fd>>(mut slot, .Some(move fd)) is .Some(old) {
+        std.sys.Fs.close_quiet(move old)
+    }
+}
+
+priv fn remove_temp_file(path: str) -> bool needs { std.sys.Fs } {
+    if path == "" { return false }
+    try {
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.remove(path)?
+            return true
+        }
+        false
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Opens `path` for streaming and writes a placeholder 44-byte WAV header.
+pub fn WavRecorder.start(mut r: WavRecorder, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    r.abort()
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Truncate)? } catch {
+        std.sys.IoError { .. } => return .Err("could not open ${path} for recording"),
+    }
+    let hdr: [u8; 44] = wav_header(0u64)
+    let ok: bool = try {
+        std.sys.Fs.write_all(fd, hdr)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        std.sys.Fs.close_quiet(move fd)
+        let _: bool = remove_temp_file(path)
+        return .Err("could not write WAV header to ${path}")
+    }
+    r.path = path.clone()
+    put_fd(mut r.fd, move fd)
+    r.data_bytes = 0u64
+    r.err = ""
+    .Ok(())
+}
+
+/// Streams a PCM chunk directly to disk. Never silently drops audio on write error.
+pub fn WavRecorder.push(mut r: WavRecorder, pcm: [u8]) needs { std.sys.Fs } {
+    if pcm.len() == 0u64 || r.err != "" { return }
+    let .Some(fd) = r.fd.take() else { return }
+    let wrote: bool = try {
+        std.sys.Fs.write_all(fd, pcm)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if wrote { r.data_bytes += pcm.len() } else { r.err = "disk write failed while recording audio" }
+    put_fd(mut r.fd, move fd)
+}
+
+/// Patches the 44-byte WAV header with the exact recorded length and closes the file.
+pub fn WavRecorder.finish(mut r: WavRecorder) -> Result<(str, u64), str> needs { std.sys.Fs } {
+    let .Some(fd) = r.fd.take() else { return .Err("no active recording") }
+    let path: str = std.mem.replace<str>(mut r.path, "")
+    let bytes: u64 = r.data_bytes
+    r.data_bytes = 0u64
+    let err: str = std.mem.replace<str>(mut r.err, "")
+    if err != "" {
+        std.sys.Fs.close_quiet(move fd)
+        let _: bool = remove_temp_file(path)
+        return .Err(err)
+    }
+    let hdr: [u8; 44] = wav_header(bytes)
+    let patched: bool = try {
+        let off: u64 = 0u64
+        while off < 44u64 {
+            let n: u64 = std.sys.Fs.write_at(fd, off, hdr[off..])?
+            if n == 0u64 { break }
+            off += n
+        }
+        off == 44u64
+    } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    if !patched {
+        let _: bool = remove_temp_file(path)
+        return .Err("could not finalize WAV header for ${path}")
+    }
+    .Ok((path, bytes))
+}
+
+/// Closes and deletes any in-progress recording file.
+pub fn WavRecorder.abort(mut r: WavRecorder) needs { std.sys.Fs } {
+    if r.fd.take() is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    let path: str = std.mem.replace<str>(mut r.path, "")
+    r.data_bytes = 0u64
+    r.err = ""
+    let _: bool = remove_temp_file(path)
+}
+
+/// Consumes the recorder and cleans up any open file descriptor.
+pub fn WavRecorder.close(move r: WavRecorder) needs { std.sys.Fs } {
+    let WavRecorder { path, fd, .. } = move r
+    if move fd is .Some(f) { std.sys.Fs.close_quiet(move f) }
+    let _: bool = remove_temp_file(path)
+}
+
+/// Removes a temporary recording file, logging to stderr on I/O error.
+pub fn remove_file_quiet(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if path == "" { return }
+    try {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("synapsed: could not delete ${path}") }
+}
+
+/// Reads persisted `busy_mode` from `<game_dir>/config/synapse.bcfg` if present.
+pub fn parse_bcfg_busy_mode(raw: str) -> Option<BusyMode> {
+    let lines: Vec<str> = raw.split("\n")
+    for i in 0u64..lines.len() {
+        let line: str = lines[i].trim()
+        if line == "" || line.starts_with("#") { continue }
+        let eq: u64 = line.find("=") ?? line.len()
+        if eq == line.len() { continue }
+        let k: str = line[0u64..eq].trim()
+        if k == "busy_mode" || k == "synapse.busy_mode" {
+            let v: str = line[eq + 1u64..].trim()
+            if BusyMode.parse(v) is .Some(mode) { return .Some(mode) }
+        }
+    }
+    .None
 }
