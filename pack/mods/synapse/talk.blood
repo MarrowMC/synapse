@@ -113,7 +113,10 @@ priv fn talk_step_core(mut t: Talk, down: bool, pressed: bool, screen_open: bool
             }
         },
         .Live { started_ns, ticks } => {
-            if !down {
+            if mic == marrow.MIC_CLOSED {
+                // Host closed the mic (for example on world disconnect): discard the partial take.
+                (if down { .Refused } else { .Idle }, .Drop)
+            } else if !down {
                 if allow_tap && !screen_open && is_quick_tap(started_ns, now_ns, ticks) {
                     (.TapWait { until_ns: now_ns + DOUBLE_TAP_WINDOW_NS, ticks: 0u16 }, .Drop)
                 } else {
@@ -140,7 +143,9 @@ priv fn talk_step_core(mut t: Talk, down: bool, pressed: bool, screen_open: bool
             }
         },
         .HandsFreeLive { key_was_down } => {
-            if mic != marrow.MIC_LIVE {
+            if mic == marrow.MIC_CLOSED {
+                (if down { .Refused } else { .Idle }, .Drop)
+            } else if mic != marrow.MIC_LIVE {
                 (if down { .Refused } else { .Idle }, .Finish)
             } else if key_was_down {
                 (.HandsFreeLive { key_was_down: down }, .Send)
@@ -166,4 +171,26 @@ pub fn Talk.step(mut t: Talk, held: bool, mic: u32) -> TalkDo {
 @budget(max_heap_allocs: 0)
 pub fn Talk.step_ex(mut t: Talk, down: bool, pressed: bool, screen_open: bool, typing: bool, now_ns: u64, mic: u32) -> TalkDo {
     talk_step_core(mut t, down, pressed, screen_open, typing, now_ns, mic, true)
+}
+
+/// True when `t` has started streaming a live recording to the companion.
+@budget(max_heap_allocs: 0)
+pub fn Talk.is_live(t: Talk) -> bool {
+    t is .Live { .. } || t is .HandsFreeLive { .. }
+}
+
+/// Aborts any active recording on world leave without triggering transcription.
+pub fn Synapse.abort_recording(mut m: Synapse) needs { marrow.Core } {
+    if !m.talk.is_recording() { return }
+    if m.talk.is_live() && m.voice_pid != 0u32 {
+        let abort: [u8; 1] = [TAG_VOICE_END.to_u8()]
+        let _: bool = marrow.Core.dev_emit(m.voice_pid, abort)
+    }
+    m.talk = .Idle
+    m.voice_pid = 0u32
+    m.voice_ticks = 0u32
+    if m.ui.status == .Listening || m.ui.status == .HandsFree {
+        m.ui.status = .Idle
+        m.ui.elapsed_s = 0u32
+    }
 }

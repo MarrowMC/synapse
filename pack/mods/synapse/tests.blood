@@ -739,3 +739,70 @@ test "issue_10_build_undo_restores_preexisting_blocks" {
         }
     }
 }
+
+test "issue_11_mic_closed_and_player_leave_drop_recording_without_transcribing" {
+    // State machine: MIC_CLOSED during live hold-to-talk or hands-free drops instead of finishing.
+    let t: Talk = .Live { started_ns: 1_000_000_000u64, ticks: 20u16 }
+    assert t.step_ex(true, false, false, false, 3_000_000_000u64, marrow.MIC_CLOSED) == .Drop
+    assert t == .Refused
+    let t_rel: Talk = .Live { started_ns: 1_000_000_000u64, ticks: 20u16 }
+    assert t_rel.step_ex(false, false, false, false, 3_000_000_000u64, marrow.MIC_CLOSED) == .Drop
+    assert t_rel == .Idle
+    let hf: Talk = .HandsFreeLive { key_was_down: false }
+    assert hf.step_ex(false, false, true, false, 3_000_000_000u64, marrow.MIC_CLOSED) == .Drop
+    assert hf == .Idle
+
+    // End-to-end: hands-free recording aborted when host closes mic emits empty TAG_VOICE_END (no thread ID).
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_agent_active(s, true)
+    let _: ai.EntityId = marrow.sim_add_player(s, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    provide { marrow.SimHost(s) } {
+        configure(s, "synapse.agent.1", "81|Mira|123")
+        marrow.sim_set_monotonic_ns(s, 1_000_000_000u64)
+        marrow.sim_set_key(s, TALK_KEY, true)
+        on_client_tick()
+        marrow.sim_advance_frame(s)
+        marrow.sim_set_monotonic_ns(s, 1_080_000_000u64)
+        marrow.sim_set_key(s, TALK_KEY, false)
+        on_client_tick()
+        marrow.sim_advance_frame(s)
+        marrow.sim_set_monotonic_ns(s, 1_180_000_000u64)
+        marrow.sim_set_key(s, TALK_KEY, true)
+        on_client_tick()
+        marrow.sim_advance_frame(s)
+        marrow.sim_set_monotonic_ns(s, 1_230_000_000u64)
+        on_client_tick()
+        marrow.sim_advance_frame(s)
+        marrow.sim_set_key(s, TALK_KEY, false)
+        on_client_tick()
+        marrow.sim_advance_frame(s)
+
+        let sample: [i16; 16] = [50i16; 16]
+        marrow.sim_mic_push_pcm(s, sample)
+        marrow.sim_set_monotonic_ns(s, 2_500_000_000u64)
+        on_client_tick()
+        // Host closes the microphone on disconnect.
+        marrow.Mic.mic_close()
+        marrow.sim_set_monotonic_ns(s, 2_550_000_000u64)
+        on_client_tick()
+        let evs: Vec<marrow.SimDevEvent> = marrow.sim_take_dev_events(s)
+        assert evs.len() >= 2u64
+        assert std.bytes.eq(evs[evs.len() - 1u64].payload.view_of(), "\x05")
+
+        // Also verify on_player_leave aborts an active recording immediately without waiting for a client tick.
+        marrow.sim_set_key(s, TALK_KEY, true)
+        marrow.sim_set_monotonic_ns(s, 3_000_000_000u64)
+        on_client_tick()
+        marrow.sim_advance_frame(s)
+        marrow.sim_set_monotonic_ns(s, 3_100_000_000u64)
+        on_client_tick()
+        let _ = marrow.sim_take_dev_events(s)
+        marrow.sim_set_event_context(s, marrow.EventContext { player_id: marrow.LOCAL_PLAYER_ID, ..marrow.event_context_empty() })
+        on_player_leave()
+        let leave_evs: Vec<marrow.SimDevEvent> = marrow.sim_take_dev_events(s)
+        assert leave_evs.len() == 1u64
+        assert std.bytes.eq(leave_evs[0u64].payload.view_of(), "\x05")
+        on_shutdown()
+    }
+}
