@@ -3,10 +3,12 @@ namespace synapse
 
 /// Server-side state for workspace stages and the dedicated mega-structure builder.
 pub struct ServerState {
-    /// Local agents and their in-world mannequins.
+    /// Local agents and their in-world bodies.
     pub npcs: Vec<Npc>
     /// Read fresh companion leases during the next server tick.
     pub agents_dirty: bool
+    /// How agents appear. Read from the saved setting when the first agent joins.
+    pub look: Option<AgentLook>
     priv swept_at: Option<(i32, marrow.Vec3d)>
     /// Authoritative workspace stages.
     pub stages: StageDeck
@@ -24,6 +26,7 @@ pub fn ServerState.new() -> ServerState {
     ServerState {
         npcs: npcs_new(),
         agents_dirty: true,
+        look: .None,
         swept_at: .None,
         stages: StageDeck.new(),
         builder: BuildEngine.new(),
@@ -66,11 +69,24 @@ priv fn ensure_server_stage(mut st: ServerState, id: u32, preset_key: str, name:
     created
 }
 
-/// Apply a stage or builder command to the authoritative world.
+/// True for the player who owns this world's agents.
+pub fn is_owner(player_id: u32) -> bool needs { marrow.WorldRead } {
+    marrow.WorldRead.player_uuid(marrow.LOCAL_PLAYER_ID) is .Some(owner) && marrow.WorldRead.player_uuid(player_id) == .Some(owner)
+}
+
+/// Apply a look, stage or builder command to the authoritative world.
 pub fn ServerState.exec_op(mut st: ServerState, sender_id: u32, raw: str) needs { marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
     let parts: Vec<str> = raw.split("|")
     if parts.len() == 0u64 { return }
     let kind: str = parts[0u64].trim()
+    if kind == "look" && parts.len() == 2u64 {
+        let .Some(look) = AgentLook.parse(parts[1u64]) else { return }
+        if !is_owner(sender_id) || st.look == .Some(look) { return }
+        st.look = .Some(look)
+        st.agents_dirty = true
+        for i in 0u64..st.npcs.len() { st.npcs[i].remove() }
+        return
+    }
     st.notify_player = sender_id
 
     if kind == "stage_new" && parts.len() >= 4u64 {

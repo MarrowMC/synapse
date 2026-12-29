@@ -42,6 +42,9 @@ test "commands match /synapses plus /synapse and /syn aliases, while /ai is remo
     assert parse_command("synapses cube tp 1") is .Some(.StageTeleport { query: "1" })
     assert parse_command("synapses build citadel 90") is .Some(.BuildPreset { preset: "citadel", rot: 1u8 })
     assert parse_command("synapses build undo") is .Some(.BuildUndo)
+    assert parse_command("synapses look") is .Some(.LookShow)
+    assert parse_command("synapses look orb") is .Some(.LookSet { look: .Orb })
+    assert parse_command("synapses look at the fog") is .Some(.Prompt { text: "look at the fog" })
     match parse_command("  synapses  cancel the gravity  ") {
         .Some(.Prompt { text }) => assert text == "cancel the gravity",
         _ => assert false,
@@ -227,7 +230,7 @@ test "held speech arrives whole and in order" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn quiet_tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Save, marrow.Ui, marrow.Net } { m.tick() }
+priv fn quiet_tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Save, marrow.Ui, marrow.Net, marrow.WorldRead } { m.tick() }
 
 test "a tick with keys up and clean config allocates nothing" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
@@ -272,14 +275,14 @@ test "an addressed instruction never goes to the other listener" {
     }
 }
 
-priv fn interact(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, target: ai.EntityId) needs { marrow.Core, marrow.Net, marrow.WorldRead } {
+priv fn interact(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, target: ai.EntityId, kind: u64) needs { marrow.Core, marrow.Net, marrow.WorldRead } {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
         st.event_cancelled = false
         st.loopback = true
     })
     marrow.sim_set_entity_interact_event(s, .Some(marrow.EntityInteractEvent {
         kind: marrow.ENTITY_INTERACT_EV_INTERACT_ON, hand: 0u8, flags: 0u32, dim: 0i32,
-        player_id: marrow.LOCAL_PLAYER_ID, target_id: target, target_type_hash: mannequin_type(),
+        player_id: marrow.LOCAL_PLAYER_ID, target_id: target, target_type_hash: kind,
         item_hash: 0u64, item_meta_id: 0u32, item_count: 0i32,
         hit_pos: marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
     }))
@@ -311,9 +314,9 @@ test "only an owned mannequin opens its own chat, then leaves on disconnect or t
             (st.world_ops.spawned_nbt[0u64].id, st.world_ops.spawned_nbt[1u64].id)
         })
         let other: ai.EntityId = marrow.WorldWrite.spawn_entity_nbt(0i32, pos, mannequin_type(), "{CustomName:'Quill'}")
-        interact(s, other)
+        interact(s, other, mannequin_type())
         assert !cancelled(s)
-        interact(s, two)
+        interact(s, two, mannequin_type())
         assert cancelled(s)
         on_client_tick()
         assert marrow.Ui.gui_screen_id() == STUDIO_SCREEN_ID.to_u32()
@@ -432,7 +435,7 @@ test "an obstructed landing cannot strand a mannequin when the player moves away
 }
 
 @budget(max_heap_allocs: 0)
-priv fn quiet_server_tick(mut st: ServerState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+priv fn quiet_server_tick(mut st: ServerState) needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
     st.tick_npcs()
 }
 
@@ -613,4 +616,88 @@ test "hands-free and long recordings past 60 seconds emit PCM cleanly with live 
     assert evs.len() >= 4u64
     assert std.bytes.eq(evs[0u64].payload.view_of(), "\x04")
     assert std.bytes.eq(evs[evs.len() - 1u64].payload.view_of(), "\x051")
+}
+
+test "an orb shows listening first, holds a reply or error, and wakes for new work" {
+    let o: OrbState = .Idle
+    o.step(.Listening, true, .Some(.Agent), 0u64)
+    assert o == .Listening
+    o.step(.Hearing, true, .None, 1u64)
+    assert o == .Thinking
+    // The next queued job keeps the status at working while the reply lands.
+    o.step(.Working, false, .Some(.Agent), 10u64)
+    assert o is .Replying { .. }
+    o.step(.Idle, true, .None, 11u64)
+    assert o is .Replying { .. }
+    o.step(.Working, true, .None, 12u64)
+    assert o == .Thinking
+    o.step(.Idle, true, .Some(.System), 13u64)
+    assert o is .Failed { .. }
+    o.step(.Idle, false, .None, 60_000_000_000u64)
+    assert o == .Idle
+    o.step(.Failed, true, .None, 60_000_000_001u64)
+    o.step(.Failed, false, .None, 90_000_000_000u64)
+    assert o is .Failed { .. }
+}
+
+priv fn spawned(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, at: u64) -> (ai.EntityId, u64) {
+    std.sync.Shared.with_mutex<marrow.SimState, (ai.EntityId, u64)>(s, |mut st: marrow.SimState| {
+        assert st.world_ops.spawned_nbt.len() == at + 1u64
+        (st.world_ops.spawned_nbt[at].id, st.world_ops.spawned_nbt[at].type_hash)
+    })
+}
+
+priv fn frame_lights(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 needs { marrow.Core, marrow.Gpu } {
+    marrow.sim_advance_frame(s)
+    let _: u32 = on_world_render_instanced()
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| { st.light_draws.len() })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn quiet_orbs(mut m: Synapse) needs { marrow.Core, marrow.WorldRead } { m.tick_orbs() }
+
+test "agents are mannequins until the player saves the orb look, and the swap goes both ways" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_agent_active(s, true)
+    let pos: marrow.Vec3d = marrow.Vec3d { x: 0.5f64, y: 80.0f64, z: 0.5f64 }
+    let _: ai.EntityId = marrow.sim_add_player(s, marrow.LOCAL_PLAYER_ID, 0i32, pos)
+    provide { marrow.SimHost(s) } {
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.loopback = true
+            st.pos = pos
+        })
+        configure(s, "synapse.agent.1", "81|Mira|123")
+        on_client_tick()
+        on_server_tick()
+        let (npc, npc_kind): (ai.EntityId, u64) = spawned(s, 0u64)
+        assert npc_kind == mannequin_type() && frame_lights(s) == 0u64
+
+        type_command(s, "synapses look orb")
+        assert marrow.Save.cfg_get("look", "npc") == "orb"
+        on_server_tick()
+        on_server_tick()
+        assert marrow.WorldRead.entity_get(npc) is .None
+        let (orb, orb_kind): (ai.EntityId, u64) = spawned(s, 1u64)
+        assert orb_kind == orb_type()
+        marrow.sim_set_entity_custom_name(s, orb, .Some("Mira @1"))
+        for i in 1u64..30u64 {
+            marrow.sim_set_monotonic_ns(s, i * 50_000_000u64)
+            on_client_tick()
+            let _: u64 = frame_lights(s)
+        }
+        assert frame_lights(s) == 9u64
+        with_client_state(|mut m: Synapse| { quiet_orbs(mut m) })
+        interact(s, orb, orb_type())
+        assert cancelled(s)
+
+        type_command(s, "synapses look npc")
+        assert frame_lights(s) == 0u64
+        on_server_tick()
+        on_server_tick()
+        assert marrow.WorldRead.entity_get(orb) is .None
+        let (_, back): (ai.EntityId, u64) = spawned(s, 2u64)
+        assert back == mannequin_type()
+        on_shutdown()
+    }
 }

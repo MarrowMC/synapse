@@ -1,0 +1,371 @@
+/// The orb look for agents: states, motion and the lights that draw it.
+namespace synapse
+
+priv const TAU: f32 = 6.2831855f32
+priv const REPLY_NS: u64 = 5_000_000_000u64
+priv const ERROR_NS: u64 = 6_000_000_000u64
+/// Height of the orb's middle above the ground it hovers over.
+pub const ORB_HOVER: f64 = 1.35f64
+
+/// How agents appear in the world.
+@derive(Copy, Eq)
+pub enum AgentLook {
+    /// A named mannequin.
+    Npc,
+    /// A floating orb of light.
+    Orb,
+}
+
+/// Config value and command word for `AgentLook`.
+pub fn AgentLook.key(l: AgentLook) -> str {
+    match l { .Npc => "npc", .Orb => "orb" }
+}
+
+/// Short UI label for `AgentLook`.
+pub fn AgentLook.label(l: AgentLook) -> str {
+    match l { .Npc => "NPC", .Orb => "Orb" }
+}
+
+/// Parses an `AgentLook` from config or command text.
+pub fn AgentLook.parse(raw: str) -> Option<AgentLook> {
+    let s: str = raw.trim()
+    if s == "npc" { return .Some(.Npc) }
+    if s == "orb" { return .Some(.Orb) }
+    .None
+}
+
+/// What an orb shows the player.
+@derive(Copy, Eq)
+pub enum OrbState {
+    /// Ready for a prompt.
+    Idle,
+    /// Hearing the player's microphone.
+    Listening,
+    /// Transcribing, working or reloading.
+    Thinking,
+    /// A reply just arrived.
+    Replying { until: u64 },
+    /// The last request or build failed.
+    Failed { until: u64 },
+}
+
+/// Moves an orb one tick. `heard` is the role of a message that arrived since the last one, and
+/// `started` is true when `status` just changed.
+@budget(max_heap_allocs: 0)
+pub fn OrbState.step(mut s: OrbState, status: AgentStatus, started: bool, heard: Option<MsgRole>, now: u64) {
+    let base: OrbState = match status {
+        .Idle => .Idle,
+        .Listening => .Listening,
+        .HandsFree => .Listening,
+        .Hearing => .Thinking,
+        .Working => .Thinking,
+        .Building => .Thinking,
+        .Failed => .Failed { until: now },
+    }
+    let holds: bool = match s {
+        .Replying { until } => now < until,
+        .Failed { until } => now < until,
+        _ => false,
+    }
+    s = if base == .Listening { base }
+        else if heard == .Some(.Agent) { .Replying { until: now + REPLY_NS } }
+        else if heard == .Some(.System) { .Failed { until: now + ERROR_NS } }
+        else if holds && !(started && base == .Thinking) { s }
+        else { base }
+}
+
+/// Everything that eases from one state to the next.
+@derive(Copy)
+priv struct Pose {
+    accent: [f32; 3]
+    /// Ring turns, in radians per second.
+    spin: f32
+    /// How bright the middle is.
+    glow: f32
+    /// How far the motes are out, from `0` to `1`.
+    motes: f32
+    /// Ripples: below zero they run inwards, above zero outwards.
+    ripple: f32
+    size: f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn OrbState.pose(s: OrbState, tint: [f32; 3]) -> Pose {
+    match s {
+        .Idle => Pose { accent: tint, spin: 0.7f32, glow: 1.6f32, motes: 0.0f32, ripple: 0.0f32, size: 1.0f32 },
+        .Listening => Pose { accent: [0.75f32, 0.95f32, 1.0f32], spin: 1.4f32, glow: 2.4f32, motes: 0.0f32, ripple: -1.0f32, size: 1.08f32 },
+        .Thinking => Pose { accent: [1.0f32, 0.42f32, 0.06f32], spin: 5.5f32, glow: 2.0f32, motes: 1.0f32, ripple: 0.0f32, size: 0.92f32 },
+        .Replying { .. } => Pose { accent: [0.16f32, 1.0f32, 0.32f32], spin: 1.8f32, glow: 3.0f32, motes: 0.0f32, ripple: 1.0f32, size: 1.12f32 },
+        .Failed { .. } => Pose { accent: [1.0f32, 0.03f32, 0.02f32], spin: 0.15f32, glow: 1.2f32, motes: 0.0f32, ripple: 0.0f32, size: 0.85f32 },
+    }
+}
+
+/// One agent's orb on the client.
+pub struct Orb {
+    /// What it shows.
+    pub state: OrbState
+    /// Status `synapsed` last sent for this agent.
+    pub status: AgentStatus
+    /// Role of a message that arrived since the last tick.
+    pub heard: Option<MsgRole>
+    priv shown: AgentStatus
+    priv entity: ai.EntityId
+    priv goal: Option<[f64; 3]>
+    priv at: [f64; 3]
+    priv pose: Pose
+    priv grown: f32
+    priv turn: f32
+    priv bob: f32
+    priv wave: f32
+}
+
+/// An orb that has not appeared yet.
+pub fn Orb.new() -> Orb {
+    Orb {
+        state: .Idle, status: .Idle, heard: .None, shown: .Idle, entity: ai.ENTITY_NULL, goal: .None, at: [0.0f64; 3],
+        pose: OrbState.Idle.pose([0.0f32; 3]), grown: 0.0f32, turn: 0.0f32, bob: 0.0f32, wave: 0.0f32,
+    }
+}
+
+/// What all orbs share for one frame.
+@derive(Copy)
+pub struct OrbScene {
+    /// Seat of the orb under the crosshair. Zero means none.
+    pub aimed: u64
+    /// Loudest microphone sample since the last tick, from `0` to `1`.
+    pub voice: f32
+    priv level: f32
+    priv last_ns: u64
+}
+
+/// No orb in view.
+pub fn OrbScene.new() -> OrbScene { OrbScene { aimed: 0u64, voice: 0.0f32, level: 0.0f32, last_ns: 0u64 } }
+
+/// Name tag of an orb's body. The client finds the body by it.
+pub fn orb_name(name: str, slot: u64) -> str { "${name} @${slot}" }
+
+/// Color of an agent's outfit or orb.
+@budget(max_heap_allocs: 0)
+pub fn agent_tint(slot: u64) -> u32 {
+    match slot {
+        1u64 => 0x38D9EBu32,
+        2u64 => 0xFFE350u32,
+        3u64 => 0x74DA62u32,
+        4u64 => 0xEE81DAu32,
+        5u64 => 0xFF922Bu32,
+        6u64 => 0x6776EDu32,
+        7u64 => 0xF34B56u32,
+        _ => 0xF3F1EAu32,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn linear(rgb: u32) -> [f32; 3] {
+    let out: [f32; 3] = [0.0f32; 3]
+    for k in 0u64..3u64 {
+        let c: f32 = ((rgb >> (16u32 - k.to_u32() * 8u32)) & 0xFFu32).to_f32() / 255.0f32
+        out[k] = c * c
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ease(from: f32, to: f32, k: f32) -> f32 { from + (to - from) * k }
+
+@budget(max_heap_allocs: 0)
+priv fn wrap(angle: f32) -> f32 { angle - std.f32.floor(angle / TAU) * TAU }
+
+@budget(max_heap_allocs: 0)
+priv fn Orb.advance(mut o: Orb, tint: [f32; 3], aimed: bool, dt: f32) {
+    let want: Pose = o.state.pose(tint)
+    let k: f32 = 1.0f32 - std.f32.exp(-6.0f32 * dt)
+    for i in 0u64..3u64 { o.pose.accent[i] = ease(o.pose.accent[i], want.accent[i], k) }
+    o.pose.spin = ease(o.pose.spin, want.spin, k)
+    o.pose.glow = ease(o.pose.glow, want.glow, k)
+    o.pose.motes = ease(o.pose.motes, want.motes, k)
+    o.pose.ripple = ease(o.pose.ripple, want.ripple, k)
+    o.pose.size = ease(o.pose.size, want.size * (if aimed { 1.12f32 } else { 1.0f32 }), k)
+    o.grown = ease(o.grown, if o.goal is .Some(_) { 1.0f32 } else { 0.0f32 }, k)
+    o.turn = wrap(o.turn + o.pose.spin * dt)
+    o.bob = wrap(o.bob + 1.6f32 * dt)
+    o.wave = o.wave + o.pose.ripple * 0.7f32 * dt
+    o.wave -= std.f32.floor(o.wave)
+    let .Some(goal) = o.goal else { return }
+    let far: f64 = std.f64.abs(goal[0u64] - o.at[0u64]) + std.f64.abs(goal[1u64] - o.at[1u64]) + std.f64.abs(goal[2u64] - o.at[2u64])
+    let glide: f64 = if o.grown < 0.05f32 || far > 32.0f64 { 1.0f64 } else { (1.0f32 - std.f32.exp(-4.0f32 * dt)).to_f64() }
+    for i in 0u64..3u64 { o.at[i] += (goal[i] - o.at[i]) * glide }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Orb.lights(o: Orb, tint: [f32; 3], cam: marrow.CameraPose, voice: f32) -> [marrow.Light; 9] {
+    let failed: bool = o.state is .Failed { .. }
+    let beat: f32 = if failed {
+        if std.f32.sin(o.bob * 7.0f32) + std.f32.sin(o.bob * 11.0f32) > 0.4f32 { 0.35f32 } else { 1.0f32 }
+    } else { 1.0f32 + 0.12f32 * std.f32.sin(o.bob * 2.0f32) }
+    let size: f32 = o.grown * (o.pose.size + 0.35f32 * voice)
+    let mid: [f64; 3] = [o.at[0u64], o.at[1u64] + (0.07f32 * std.f32.sin(o.bob)).to_f64(), o.at[2u64]]
+    let body: [f32; 3] = if failed { o.pose.accent } else { tint }
+    let flat: u32 = marrow.LIGHT_CALM | marrow.LIGHT_EVEN_FADE | marrow.LIGHT_NO_SHADOW
+
+    let shell: marrow.Light = marrow.Light.orb(mid, 0.27f32 * size, body)
+    shell.glow = 0.8f32 * beat
+    shell.power = 0.9f32 * o.pose.glow * beat * o.grown
+    shell.reach = 7.0f32
+    shell.flags = marrow.LIGHT_CALM
+    let out: [marrow.Light; 9] = [shell; 9]
+
+    let heart: marrow.Light = marrow.Light.orb(mid, 0.13f32 * size, body)
+    heart.glow = o.pose.glow * beat
+    heart.power = 0.0f32
+    heart.flags = flat | marrow.LIGHT_SOFT_EDGE
+    out[1u64] = heart
+
+    for i in 0u64..2u64 {
+        let side: f32 = if i == 0u64 { 1.0f32 } else { -1.0f32 }
+        let yaw: f32 = o.turn * side + i.to_f32() * 1.9f32
+        let lean: f32 = 0.9f32 + 0.25f32 * std.f32.sin(o.bob + i.to_f32() * 2.0f32)
+        let right: [f32; 3] = [std.f32.cos(yaw), 0.0f32, -std.f32.sin(yaw)]
+        let normal: [f32; 3] = [std.f32.sin(yaw) * std.f32.sin(lean), std.f32.cos(lean), std.f32.cos(yaw) * std.f32.sin(lean)]
+        let ring: marrow.Light = marrow.Light.ring(mid, right, normal, (0.4f32 + 0.07f32 * i.to_f32()) * size, o.turn * 2.0f32 * side, 5.2f32, 0.02f32 * size, o.pose.accent)
+        ring.glow = 2.2f32 * beat
+        ring.power = 0.0f32
+        ring.flags = flat
+        out[2u64 + i] = ring.tapered(0.35f32)
+    }
+
+    for i in 0u64..3u64 {
+        let a: f32 = o.turn + i.to_f32() * TAU / 3.0f32
+        let r: f64 = (0.62f32 * size * o.pose.motes).to_f64()
+        let mote: marrow.Light = marrow.Light.orb([
+            mid[0u64] + std.f32.cos(a).to_f64() * r,
+            mid[1u64] + (std.f32.sin(a * 2.0f32 + o.bob)).to_f64() * r * 0.35f64,
+            mid[2u64] + std.f32.sin(a).to_f64() * r,
+        ], 0.045f32 * size * o.pose.motes, o.pose.accent)
+        mote.glow = 3.0f32
+        mote.power = 0.0f32
+        mote.flags = flat
+        out[4u64 + i] = mote
+    }
+
+    // Ripples face the camera, so they read from every side.
+    let dx: f32 = (cam.x - mid[0u64]).to_f32()
+    let dy: f32 = (cam.y - mid[1u64]).to_f32()
+    let dz: f32 = (cam.z - mid[2u64]).to_f32()
+    let ground: f32 = std.num.max(std.f32.sqrt(dx * dx + dz * dz), 0.001f32)
+    let away: f32 = std.f32.sqrt(ground * ground + dy * dy)
+    let normal: [f32; 3] = [dx / away, dy / away, dz / away]
+    let right: [f32; 3] = [dz / ground, 0.0f32, -dx / ground]
+    for i in 0u64..2u64 {
+        let step: f32 = o.wave + i.to_f32() * 0.5f32
+        let p: f32 = step - std.f32.floor(step)
+        let ripple: marrow.Light = marrow.Light.ring(mid, right, normal, (0.36f32 + 0.42f32 * p) * size, 0.0f32, TAU, 0.014f32 * size, o.pose.accent)
+        ripple.glow = 1.8f32 * std.f32.abs(o.pose.ripple) * (0.45f32 + voice)
+        ripple.power = 0.0f32
+        ripple.fade = p
+        ripple.flags = flat
+        out[7u64 + i] = ripple
+    }
+    out
+}
+
+// The server owns the body. Look it up again only while it is missing.
+priv fn Synapse.find_orb(mut m: Synapse, slot: u64) needs { marrow.WorldRead } {
+    let player: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    let lo: marrow.Vec3d = marrow.Vec3d { x: player.x - 16.0f64, y: player.y - 16.0f64, z: player.z - 16.0f64 }
+    let hi: marrow.Vec3d = marrow.Vec3d { x: player.x + 16.0f64, y: player.y + 16.0f64, z: player.z + 16.0f64 }
+    let ids: [ai.EntityId; 16] = [ai.ENTITY_NULL; 16]
+    let infos: [marrow.EntityInfo; 16] = [marrow.entity_info_empty(); 16]
+    let found: u64 = marrow.WorldRead.entity_query_infos(marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID), lo, hi, orb_type(), mut ids, mut infos).to_u64()
+    let want: str = orb_name(m.contacts[slot].presence.label(), slot)
+    let name: [u8; 32] = [0u8; 32]
+    for i in 0u64..std.num.min(found, ids.len()) {
+        let n: i64 = marrow.WorldRead.entity_custom_name(ids[i], mut name)
+        if n == want.len().to_i64() && std.bytes.eq(name[0u64..want.len()], want) {
+            m.contacts[slot].orb.entity = ids[i]
+            return
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Orb.follow(mut o: Orb, status: AgentStatus, now: u64) needs { marrow.WorldRead } {
+    o.goal = .None
+    if marrow.WorldRead.entity_get(o.entity) is .Some(info) && info.type_hash == orb_type() {
+        o.goal = .Some([info.pos.x, info.pos.y + ORB_HOVER, info.pos.z])
+    }
+    o.state.step(status, status != o.shown, o.heard, now)
+    o.shown = status
+    o.heard = .None
+}
+
+/// Follow each body and move each state once per client tick.
+pub fn Synapse.tick_orbs(mut m: Synapse) needs { marrow.Core, marrow.WorldRead } {
+    if m.ui.look != .Orb { return }
+    let now: u64 = marrow.Core.monotonic_ns()
+    for i in 1u64..m.contacts.len() {
+        let pid: u32 = m.contacts[i].presence.pid()
+        if pid == 0u32 { continue }
+        if m.contacts[i].orb.goal is .None && m.until_check % 10u8 == 0u8 { m.find_orb(i) }
+        let status: AgentStatus = if m.talk.is_recording() && m.voice_pid == pid { .Listening }
+            else if i == m.selected { m.ui.status }
+            else { m.contacts[i].orb.status }
+        m.contacts[i].orb.follow(status, now)
+    }
+}
+
+/// Draw every orb and find the one the player looks at.
+pub fn Synapse.draw_orbs(mut m: Synapse) needs { marrow.Core, marrow.Gpu } {
+    m.orbs.aimed = 0u64
+    if m.ui.look != .Orb { return }
+    let now: u64 = marrow.Core.monotonic_ns()
+    let dt: f32 = std.num.min((now - std.num.min(m.orbs.last_ns, now)).to_f32() / 1_000_000_000.0f32, 0.1f32)
+    m.orbs.last_ns = now
+    let voice: f32 = if m.talk.is_recording() { m.orbs.voice } else { 0.0f32 }
+    m.orbs.level = ease(m.orbs.level, voice, 1.0f32 - std.f32.exp(-14.0f32 * dt))
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    m.orbs.aimed = m.aimed_orb(cam)
+    for i in 1u64..m.contacts.len() {
+        let pid: u32 = m.contacts[i].presence.pid()
+        if pid == 0u32 { continue }
+        let tint: [f32; 3] = linear(agent_tint(i))
+        m.contacts[i].orb.advance(tint, i == m.orbs.aimed, dt)
+        if m.contacts[i].orb.grown < 0.02f32 { continue }
+        marrow.Gpu.light_draw(m.contacts[i].orb.lights(tint, cam, if pid == m.voice_pid { m.orbs.level } else { 0.0f32 }))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Synapse.aimed_orb(m: Synapse, cam: marrow.CameraPose) -> u64 {
+    let yaw: f64 = cam.yaw.to_f64() * RAD
+    let pitch: f64 = cam.pitch.to_f64() * RAD
+    let look: [f64; 3] = [-std.f64.sin(yaw) * std.f64.cos(pitch), -std.f64.sin(pitch), std.f64.cos(yaw) * std.f64.cos(pitch)]
+    let best: u64 = 0u64
+    let nearest: f64 = 12.0f64
+    for i in 1u64..m.contacts.len() {
+        if m.contacts[i].presence.pid() == 0u32 || m.contacts[i].orb.goal is .None { continue }
+        let at: [f64; 3] = m.contacts[i].orb.at
+        let d: [f64; 3] = [at[0u64] - cam.x, at[1u64] - cam.y, at[2u64] - cam.z]
+        let along: f64 = d[0u64] * look[0u64] + d[1u64] * look[1u64] + d[2u64] * look[2u64]
+        let off: f64 = d[0u64] * d[0u64] + d[1u64] * d[1u64] + d[2u64] * d[2u64] - along * along
+        if along > 0.0f64 && along < nearest && off < 0.36f64 {
+            nearest = along
+            best = i
+        }
+    }
+    best
+}
+
+/// Save the look, tell the local server and confirm in chat.
+pub fn Synapse.set_look(mut m: Synapse, look: AgentLook) needs { marrow.Net, marrow.Save, marrow.Ui } {
+    m.ui.look = look
+    marrow.Save.cfg_set("look", look.key())
+    let _: bool = marrow.Save.cfg_flush()
+    let _: bool = send_server_op("look|${look.key()}")
+    chat("§a[synapses] §fagents appear as: §b${look.label()}")
+}
+
+/// Draws agents that use the orb look.
+pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.Gpu } {
+    with_client_state(|mut m: Synapse| { m.draw_orbs() })
+    0u32
+}

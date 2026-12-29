@@ -1,4 +1,4 @@
-/// Named vanilla mannequins for the local player's connected coding agents.
+/// In-world bodies for the local player's connected coding agents: mannequins, or anchors for orbs.
 namespace synapse
 
 priv const RAD: f64 = 0.017453292519943295f64
@@ -6,7 +6,7 @@ priv const RAD: f64 = 0.017453292519943295f64
 /// A queued spawn has a transient handle. Marrow resolves it on subsequent ticks.
 @derive(Copy)
 pub enum Body {
-    /// No mannequin in the world.
+    /// No body in the world.
     Absent,
     /// Spawn was refused or there was no room. Retry after a short pause.
     Waiting { retry: u64 },
@@ -31,9 +31,13 @@ pub fn npcs_new() -> Vec<Npc> {
     actors
 }
 
-/// Registry key used for both spawning and filtering interactions.
+/// Registry key of the NPC look, used for both spawning and filtering interactions.
 @budget(max_heap_allocs: 0)
 pub fn mannequin_type() -> u64 { std.hash.xxh64("minecraft:mannequin", 0u64) }
+
+/// Registry key of the orb look: an invisible, clickable box. The client draws the orb in it.
+@budget(max_heap_allocs: 0)
+pub fn orb_type() -> u64 { std.hash.xxh64("minecraft:interaction", 0u64) }
 
 /// Place the first pair in front of the player, then fill out the circle.
 @budget(max_heap_allocs: 0)
@@ -64,23 +68,27 @@ pub fn Npc.remove(mut npc: Npc) needs { marrow.WorldWrite } {
     npc.body = .Absent
 }
 
-priv fn Npc.spawn(mut npc: Npc, slot: u64, dim: i32, pos: marrow.Vec3d) needs { marrow.WorldWrite } {
+priv fn Npc.spawn(mut npc: Npc, slot: u64, look: AgentLook, dim: i32, pos: marrow.Vec3d) needs { marrow.WorldWrite } {
     let name: str = npc.presence.label()
-    let (color, dye, item): (str, u32, str) = match slot {
-        1u64 => ("aqua", 0x38D9EBu32, "writable_book"),
-        2u64 => ("yellow", 0xFFE350u32, "feather"),
-        3u64 => ("green", 0x74DA62u32, "oak_sapling"),
-        4u64 => ("light_purple", 0xEE81DAu32, "amethyst_shard"),
-        5u64 => ("gold", 0xFF922Bu32, "spyglass"),
-        6u64 => ("blue", 0x6776EDu32, "compass"),
-        7u64 => ("red", 0xF34B56u32, "redstone_torch"),
-        _ => ("white", 0xF3F1EAu32, "clock"),
+    let (color, item): (str, str) = match slot {
+        1u64 => ("aqua", "writable_book"),
+        2u64 => ("yellow", "feather"),
+        3u64 => ("green", "oak_sapling"),
+        4u64 => ("light_purple", "amethyst_shard"),
+        5u64 => ("gold", "spyglass"),
+        6u64 => ("blue", "compass"),
+        7u64 => ("red", "redstone_torch"),
+        _ => ("white", "clock"),
     }
-    let tint: str = "components:{'minecraft:dyed_color':${dye}}"
+    let tint: str = "components:{'minecraft:dyed_color':${agent_tint(slot)}}"
     let gear: str = "{head:{id:'minecraft:leather_helmet',${tint}},chest:{id:'minecraft:leather_chestplate',${tint}},mainhand:{id:'minecraft:${item}'}}"
     // Store the mod-scoped "NPC" marker in the spawn itself, before a chunk can unload.
-    let snbt: str = "{CustomName:{text:'${name}'},CustomNameVisible:1b,description:{text:'@${slot} · Talk',color:'${color}'},immovable:1b,NoGravity:1b,Invulnerable:1b,Silent:1b,equipment:${gear},Tags:['synapse.agent'],data:{'marrow:mods':{synapse:[B;78b,80b,67b]}}}"
-    let id: ai.EntityId = marrow.WorldWrite.spawn_entity_nbt(dim, pos, mannequin_type(), snbt)
+    let mark: str = "CustomNameVisible:1b,Tags:['synapse.agent'],data:{'marrow:mods':{synapse:[B;78b,80b,67b]}}"
+    let (kind, snbt): (u64, str) = match look {
+        .Npc => (mannequin_type(), "{CustomName:{text:'${name}'},description:{text:'@${slot} · Talk',color:'${color}'},immovable:1b,NoGravity:1b,Invulnerable:1b,Silent:1b,equipment:${gear},${mark}}"),
+        .Orb => (orb_type(), "{CustomName:{text:'${orb_name(name, slot)}',color:'${color}'},width:0.9f,height:1.7f,response:1b,${mark}}"),
+    }
+    let id: ai.EntityId = marrow.WorldWrite.spawn_entity_nbt(dim, pos, kind, snbt)
     if id.bits != 0u64 { npc.body = .Present { entity: id, dim } }
 }
 
@@ -103,12 +111,12 @@ priv fn Npc.stay(mut npc: Npc, player: marrow.Vec3d, dim: i32) -> Option<marrow.
     .None
 }
 
-priv fn Npc.position(mut npc: Npc, slot: u64, now: u64, player: marrow.Vec3d, yaw: f32, dim: i32, taken: [Option<marrow.Vec3d>]) -> Option<marrow.Vec3d> needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+priv fn Npc.position(mut npc: Npc, slot: u64, look: AgentLook, now: u64, player: marrow.Vec3d, yaw: f32, dim: i32, taken: [Option<marrow.Vec3d>]) -> Option<marrow.Vec3d> needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     if npc.body is .Waiting { retry } && now < retry { return .None }
     for step in 0u64..MAX_AGENTS {
         let spot: u64 = (slot - 1u64 + step) % MAX_AGENTS + 1u64
         let .Some(pos) = standing_spot(spot, dim, player, yaw, taken) else { continue }
-        if !(npc.body is .Present { .. }) { npc.spawn(slot, dim, pos) }
+        if !(npc.body is .Present { .. }) { npc.spawn(slot, look, dim, pos) }
         if npc.body is .Present { entity, .. } {
             if marrow.WorldWrite.entity_set_pose(entity, pos.x, pos.y, pos.z, facing(pos, player), 0.0f32) { return .Some(pos) }
             npc.remove()
@@ -124,7 +132,7 @@ priv fn Npc.position(mut npc: Npc, slot: u64, now: u64, player: marrow.Vec3d, ya
 }
 
 // A teleport can unload the old chunk before a queued despawn reaches it. Check the
-// newly loaded area once. Player-made mannequins have no Synapse data.
+// newly loaded area once. Player-made entities have no Synapse data.
 priv fn ServerState.remove_orphans(mut st: ServerState, dim: i32, pos: marrow.Vec3d) needs { marrow.WorldRead, marrow.WorldWrite } {
     if st.swept_at is .Some((prev_dim, prev)) && prev_dim == dim {
         let dx: f64 = prev.x - pos.x
@@ -139,7 +147,7 @@ priv fn ServerState.remove_orphans(mut st: ServerState, dim: i32, pos: marrow.Ve
     let count: u32 = marrow.WorldRead.entity_query_box(dim, lo, hi, mut ids)
     for i in 0u64..count.to_u64() {
         let .Some(info) = marrow.WorldRead.entity_get(ids[i]) else { continue }
-        if info.type_hash != mannequin_type() { continue }
+        if info.type_hash != mannequin_type() && info.type_hash != orb_type() { continue }
         let tracked: bool = for j in 0u64..st.npcs.len() {
             if st.npcs[j].owns(ids[i]) { break true }
         } else { false }
@@ -152,7 +160,7 @@ priv fn ServerState.remove_orphans(mut st: ServerState, dim: i32, pos: marrow.Ve
 }
 
 /// Reconcile changed leases on config reload. Movement and expiry run twice per second.
-pub fn ServerState.tick_npcs(mut st: ServerState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+pub fn ServerState.tick_npcs(mut st: ServerState) needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
     if !st.agents_dirty && st.tick_count % 10u64 != 0u64 { return }
     let now: u64 = marrow.Core.monotonic_ns()
     let occupied: bool = false
@@ -172,6 +180,8 @@ pub fn ServerState.tick_npcs(mut st: ServerState) needs { marrow.Core, marrow.Wo
     let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
     if sweep { st.remove_orphans(dim, pos) }
     if !occupied { return }
+    let look: AgentLook = st.look ?? (AgentLook.parse(marrow.Save.cfg_get("look", "npc")) ?? .Npc)
+    st.look = .Some(look)
     // Reserve existing positions first, including higher slots that arrived earlier.
     let taken: [Option<marrow.Vec3d>; 8] = [.None; 8]
     for i in 0u64..st.npcs.len() {
@@ -179,7 +189,7 @@ pub fn ServerState.tick_npcs(mut st: ServerState) needs { marrow.Core, marrow.Wo
     }
     for i in 0u64..st.npcs.len() {
         if taken[i] is .Some(_) || st.npcs[i].presence.pid() == 0u32 { continue }
-        taken[i] = st.npcs[i].position(i + 1u64, now, pos, yaw, dim, taken)
+        taken[i] = st.npcs[i].position(i + 1u64, look, now, pos, yaw, dim, taken)
     }
 }
 

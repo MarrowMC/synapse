@@ -59,7 +59,7 @@ pub fn BusyMode.parse(raw: str) -> Option<BusyMode> {
     .None
 }
 
-/// Net channel for client-to-server stage and builder commands.
+/// Net channel for client-to-server look, stage and builder commands.
 pub const NET_C2S_OP: u64 = 0x5359_4E31_0000_0001u64
 /// Net channel for server-to-client stage and builder status snapshots.
 pub const NET_S2C_SYNC: u64 = 0x5359_4E31_0000_0002u64
@@ -82,6 +82,10 @@ pub enum Command {
     Cancel
     /// Show or set busy behavior (`queue` or `interrupt`/`steer`).
     BusySetting { mode: str }
+    /// Show how agents appear.
+    LookShow
+    /// Set how agents appear.
+    LookSet { look: AgentLook }
     /// Send a prompt on the active thread.
     Prompt { text: str }
     /// Switch to thread `id` and send a prompt in one command (`/synapses #2 ...`).
@@ -175,6 +179,7 @@ pub fn parse_command(raw: str) -> Option<Command> {
         if sub == "status" { return .Some(.Status) }
         if sub == "cancel" || sub == "stop" { return .Some(.Cancel) }
         if sub == "busy" { return .Some(.BusySetting { mode: "" }) }
+        if sub == "look" { return .Some(.LookShow) }
         if sub == "agents" { return .Some(.AgentList) }
         if sub == "threads" { return .Some(.ThreadList) }
         if sub == "history" || sub == "log" || sub == "chat" { return .Some(.ThreadHistory) }
@@ -190,6 +195,8 @@ pub fn parse_command(raw: str) -> Option<Command> {
     }
     if sub == "new" { return .Some(.ThreadNew { title: tail }) }
     if sub == "busy" { return .Some(.BusySetting { mode: tail }) }
+    // Anything else after "look" is a prompt, such as "look at the fog".
+    if sub == "look" && AgentLook.parse(tail) is .Some(look) { return .Some(.LookSet { look }) }
     if sub == "thread" {
         if tail == "" || tail == "list" { return .Some(.ThreadList) }
         let (tsub, ttail): (str, str) = split_word(tail)

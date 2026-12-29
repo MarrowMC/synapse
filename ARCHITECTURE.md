@@ -18,8 +18,9 @@ The companion talks to Marrow's control server on `127.0.0.1` using `<game>/.mar
 2. The companion takes a nonblocking OS lock on one of eight `.marrow/synapse-N.lock` files. It writes `pid|name|pulse` to `synapse.agent.N` every four seconds. The lock lasts until the process closes the descriptor or exits. The file may remain.
 3. The client and integrated server read the same config in separate state domains. A changed pulse renews the slot for 12 seconds. Clearing it disconnects immediately. Re-reading a stale value cannot renew it. The client keeps a thread deck and a draft per listener. A replacement process gets a fresh deck.
 4. The server spawns a named vanilla mannequin in open space. It checks distance and facing twice per second and on registration changes. It moves the NPC when the player travels more than eight blocks. A mod-scoped marker distinguishes an orphan reloaded with a chunk from a player-made mannequin, even one with the same name.
+   With the orb look the body is an invisible `minecraft:interaction` entity with the same placement, marker and ownership checks. The client finds it by its name tag and draws the orb there each frame with `Gpu.light_draw`. `OrbState.step` picks the state from the agent's status, replies and the microphone. Only the owner sees orbs; other players on the LAN see the name tag.
 5. The server checks the interacting player's UUID and the tracked entity before sending `talk|slot|pid` to the owner. The client checks the slot still belongs to that process before opening Studio. No player text or audio travels in this packet.
-6. `synapse.<pid>.tp` / `synapse.<pid>.t.<n>` (paginated thread lists, including synced T3 Code threads), `.reply` and `.status` update each listener's conversation independently. Replies also use `POST /act` with `local_msg` for local chat. Client busy-mode preference (`queue` vs `interrupt`) persists in `config/synapse.bcfg`. Stages and builds belong to the shared world.
+6. `synapse.<pid>.tp` / `synapse.<pid>.t.<n>` (paginated thread lists, including synced T3 Code threads), `.reply` and `.status` update each listener's conversation independently. Replies also use `POST /act` with `local_msg` for local chat. Client busy-mode (`queue` vs `interrupt`) and look (`npc` vs `orb`) preferences persist in `config/synapse.bcfg`. The client sends `look|<value>` to the integrated server, which accepts it only from the owner. Stages and builds belong to the shared world.
 
 ## Mod layout (`pack/mods/synapse` + `pack/mods/echo`)
 
@@ -27,7 +28,8 @@ The companion talks to Marrow's control server on `127.0.0.1` using `<game>/.mar
 | --- | --- |
 | `command.blood` | `/synapses` parser, agent addresses and message kinds |
 | `agents.blood` | Presence expiry, agent selection and per-agent Studio state |
-| `npc.blood` | Mannequin spawn, follow, ownership checks and removal |
+| `npc.blood` | Body spawn (mannequin or orb anchor), follow, ownership checks and removal |
+| `orb.blood` | `AgentLook` setting, orb state machine, motion, lights and crosshair targeting |
 | `threads.blood` | Client multi-thread deck, auto-titling, transcript history, and `POST /config` sync |
 | `stages.blood` | Isolated 48x32x48 sky-grid workspace cubes (`lab`, `grass`, `studio`, `night`, `arena`, `void`) |
 | `builder.blood` | Dedicated mega-structure engine: 8 presets, Echo Blueprint previews, declarative spec DSL, chunked tick-paced `WorldWrite` queue, rotation, and undo |
