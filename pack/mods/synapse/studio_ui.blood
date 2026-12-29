@@ -383,8 +383,8 @@ pub fn StudioUi.draw_studio(mut ui: StudioUi, contact: Contact, selected: u64, n
             ui_text_clipped("syn.agent.name", title, cx + 9.0f32, cy + 4.0f32, cw - right_reserve - 9.0f32, MC_INK)
             draw_prompt_view(mut ui, contact, name, stages, cx, cy + 20.0f32, cw, ch - 20.0f32)
         },
-        .Stages => draw_stages_view(mut ui, stages, cx, cy, cw, ch),
-        .Builder => draw_builder_view(mut ui, stages, cx, cy, cw, ch),
+        .Stages => { ui.prompt_focused = false; draw_stages_view(mut ui, stages, cx, cy, cw, ch) },
+        .Builder => { ui.prompt_focused = false; draw_builder_view(mut ui, stages, cx, cy, cw, ch) },
     }
 }
 

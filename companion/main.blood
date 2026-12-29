@@ -6,6 +6,7 @@ priv const REMIND_NS: u64 = 2_000_000_000u64
 priv const T3_SYNC_NS: u64 = 15_000_000_000u64
 priv const BUILDING: str = "§bbuilding"
 priv const VOICE_BYTES_PER_MS: u64 = 96u64
+priv const MAX_PENDING_WAVS: u64 = 32u64
 
 priv struct ActiveStt {
     priv thread: u32
@@ -166,6 +167,9 @@ priv fn Daemon.start_stt(mut d: Daemon, thread: u32, wav_path: str) needs { std.
 priv fn Daemon.enqueue_stt(mut d: Daemon, thread: u32, wav_path: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
     if d.stt is .None {
         d.start_stt(thread, wav_path)
+    } else if d.pending_wavs.len() >= MAX_PENDING_WAVS {
+        remove_file_quiet(wav_path)
+        d.show("§cvoice queue full (${MAX_PENDING_WAVS}), wait or /synapses cancel", "system")
     } else {
         d.pending_wavs.push(PendingWav { thread, wav_path: wav_path.clone() })
         d.show("§equeued voice (${d.pending_wavs.len()})", "actionbar")
@@ -305,7 +309,22 @@ priv fn Daemon.receive(mut d: Daemon, s: Sent) needs { std.sys.Clock, std.sys.En
         }
         return
     }
-    if s.tag == TAG_CANCEL { d.handle(.Cancel); return }
+    if s.tag == TAG_CANCEL {
+        if d.jq.job == .Idle {
+            let had_voice: bool = d.stt is .Some(_) || d.pending_wavs.len() > 0u64
+            if d.stt.take() is .Some(st) { st.stop() }
+            for i in 0u64..d.pending_wavs.len() { remove_file_quiet(d.pending_wavs[i].wav_path) }
+            d.pending_wavs.clear()
+            d.recorder.abort()
+            if had_voice {
+                d.show("§7cancelled", "actionbar")
+                d.sync_ui_status(d.threads.title(d.threads.active_id))
+                return
+            }
+        }
+        d.handle(.Cancel)
+        return
+    }
     if s.tag == TAG_STATUS { d.handle(.Status); return }
     if s.tag == TAG_THREAD_NEW {
         let raw: str = std.text.from_utf8_lossy(payload)

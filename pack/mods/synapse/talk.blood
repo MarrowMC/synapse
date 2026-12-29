@@ -103,11 +103,13 @@ priv fn talk_step_core(mut t: Talk, down: bool, pressed: bool, screen_open: bool
                     (.Idle, .Drop)
                 }
             } else if mic == marrow.MIC_LIVE {
-                (.Live { started_ns, ticks: ticks + 1u16 }, .Start)
+                let nt: u16 = if ticks < 65000u16 { ticks + 1u16 } else { ticks }
+                (.Live { started_ns, ticks: nt }, .Start)
             } else if mic == marrow.MIC_FAILED {
                 (.Refused, .Fail)
             } else {
-                (.Opening { started_ns, ticks: ticks + 1u16 }, .Rest)
+                let nt: u16 = if ticks < 65000u16 { ticks + 1u16 } else { ticks }
+                (.Opening { started_ns, ticks: nt }, .Rest)
             }
         },
         .Live { started_ns, ticks } => {

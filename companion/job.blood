@@ -79,6 +79,8 @@ pub struct Step {
 
 /// Shorter recordings are a tapped key.
 pub const MIN_SPEECH_MS: u64 = 300u64
+/// Maximum prompts held in the FIFO busy queue before rejecting with a visible notice.
+pub const MAX_QUEUED_PROMPTS: u64 = 64u64
 
 /// Pure job state machine with FIFO queue and interrupt/steer support. Never drops messages.
 pub struct JobQueue {
@@ -116,6 +118,13 @@ pub fn JobQueue.step(mut jq: JobQueue, ev: Event) -> Step {
         },
         (.Working { .. }, .Prompt { thread, text }) => match jq.mode {
             .Queue => {
+                if jq.queued.len() >= MAX_QUEUED_PROMPTS {
+                    return Step {
+                        act: .Rest,
+                        chat: "§cqueue full (${MAX_QUEUED_PROMPTS}), wait or /synapses cancel",
+                        bar: "§cqueue full",
+                    }
+                }
                 jq.queued.push(QueuedPrompt { thread, text: text.clone() })
                 let n: u64 = jq.queued.len()
                 Step {

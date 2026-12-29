@@ -124,8 +124,10 @@ pub fn parse_call(line: str) -> Call {
                 return .Answer { line: refusal(id, -32602i64, "thread_sync needs threads array") }
             }
             let items: Vec<(str, str)> = Vec.new<(str, str)>()
-            while arr.next_elem()? is .Some(el) {
-                let eid: str = el.str_or("external_id", "")?.trim()
+            while items.len() < MAX_THREADS && arr.next_elem()? is .Some(el) {
+                let raw_eid: str = el.str_or("external_id", "")?.trim()
+                if raw_eid.len() > 128u64 { continue }
+                let eid: str = tidy(raw_eid, 128u64)
                 let title: str = el.str_or("title", "")?.trim()
                 if eid != "" && title != "" { items.push((eid, title)) }
             }

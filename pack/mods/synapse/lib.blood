@@ -234,6 +234,7 @@ priv fn Synapse.send_prompt(mut m: Synapse, text: str) needs { marrow.Core, marr
 priv fn Synapse.cancel_active(mut m: Synapse) needs { marrow.Core, marrow.Mic, marrow.Ui } {
     if m.talk.is_recording() {
         marrow.Mic.mic_close()
+        if m.voice_pid != 0u32 { let _: bool = emit_to(m.voice_pid, TAG_VOICE_END, "", true) }
         m.talk = .Idle
         m.voice_ticks = 0u32
         m.ui.status = .Idle
@@ -486,6 +487,7 @@ pub fn Synapse.tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mi
             marrow.Mic.mic_close()
             m.voice_ticks = 0u32
             if m.ui.status == .Listening || m.ui.status == .HandsFree {
+                if m.voice_pid != 0u32 { let _: bool = emit_to(m.voice_pid, TAG_VOICE_END, "", true) }
                 m.ui.status = .Idle
                 m.ui.elapsed_s = 0u32
                 let pid: u32 = m.contacts[m.selected].presence.pid()
