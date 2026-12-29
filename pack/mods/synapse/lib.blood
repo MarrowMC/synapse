@@ -4,7 +4,7 @@ namespace synapse
 /// Pressed to toggle Synapse Studio.
 pub const STUDIO_KEY: u32 = marrow.KEY_J
 
-priv const USAGE: str = "§7[synapses] §f/synapses§7 (open UI), §f/synapses [@name] <prompt>§7, §fagents§7, §f#<id> <prompt>§7, §fnew [title]§7, §fthread <id>§7, §fbusy queue|steer§7, §fhistory§7, §fstage new|tp|reset|clear§7, §fbuild <preset|undo>§7, §f[J]§7 UI, hold or double-tap §f[R]§7 talk"
+priv const USAGE: str = "§7[synapses] §f/synapses§7 (open UI), §f/synapses [@name] <prompt>§7, §fagents§7, §f#<id> <prompt>§7, §fnew [title]§7, §fthread <id>§7, §fbusy queue|steer§7, §flook npc|orb§7, §fhistory§7, §fstage new|tp|reset|clear§7, §fbuild <preset|undo>§7, §f[J]§7 UI, hold or double-tap §f[R]§7 talk"
 /// Message shown when the local player has no selected listener.
 pub const NO_LISTENER: str = "§7[synapses] Start synapsed or ask an MCP agent to listen, then use /synapses agents."
 priv const NO_AGENT: str = "§c[synapses] start the game with -Dmarrow.agent=true to talk to synapsed"
@@ -28,6 +28,8 @@ pub struct Synapse {
     priv voice_started_ns: u64
     priv voice_ticks: u32
     priv prefs_loaded: bool
+    /// What the orbs share between frames.
+    pub orbs: OrbScene
     /// Client-mirrored workspace stages.
     pub stages: StageDeck
     /// Echo Studio UI and HUD dock.
@@ -54,6 +56,7 @@ pub fn Synapse.new() -> Synapse {
         stages: StageDeck.new(),
         ui: StudioUi.new(),
         cfg_dirty: true,
+        orbs: OrbScene.new(),
         pcm: [0i16; 4800],
         raw: [0u8; 9601],
         rx_buf: [0u8; 1024],
@@ -158,6 +161,7 @@ priv fn Synapse.load_prefs(mut m: Synapse) needs { marrow.Save } {
     m.prefs_loaded = true
     let raw: str = marrow.Save.cfg_get("busy_mode", "queue")
     if BusyMode.parse(raw) is .Some(mode) { m.ui.busy_mode = mode }
+    if AgentLook.parse(marrow.Save.cfg_get("look", "npc")) is .Some(look) { m.ui.look = look }
 }
 
 priv fn Synapse.set_busy_mode(mut m: Synapse, mode: BusyMode) needs { marrow.Core, marrow.Save, marrow.Ui } {
@@ -194,8 +198,10 @@ priv fn Synapse.pump(mut m: Synapse) -> bool needs { marrow.Core, marrow.Mic } {
     let n: u64 = marrow.Mic.mic_read(mut m.pcm).to_u64()
     if n == 0u64 { return false }
     m.raw[0u64] = TAG_VOICE.to_u8()
+    m.orbs.voice = 0.0f32
     for i in 0u64..n {
         let v: u16 = marrow.pcm_i16_to_u16(m.pcm[i])
+        m.orbs.voice = std.num.max(m.orbs.voice, std.f32.abs(m.pcm[i].to_f32()) / 32768.0f32)
         m.raw[i * 2u64 + 1u64] = (v & 0xFFu16).to_u8()
         m.raw[i * 2u64 + 2u64] = (v >> 8u16).to_u8()
     }
@@ -389,7 +395,7 @@ priv fn Synapse.drain_s2c(mut m: Synapse) needs { marrow.Core, marrow.Net, marro
 }
 
 /// Runs one tick of push-to-talk, double-tap hands-free, Studio hotkey check, config sync, and server sync.
-pub fn Synapse.tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Save, marrow.Ui, marrow.Net } {
+pub fn Synapse.tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Save, marrow.Ui, marrow.Net, marrow.WorldRead } {
     let down: bool = marrow.Input.key_down(TALK_KEY)
     let pressed: bool = marrow.Input.key_just_pressed(TALK_KEY)
     let open_hit: bool = marrow.Input.key_just_pressed(STUDIO_KEY)
@@ -400,6 +406,7 @@ pub fn Synapse.tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mi
     m.until_check -= 1u8
     m.pull_config()
     m.drain_s2c()
+    m.tick_orbs()
 
     if open_hit && !m.ui.open && !marrow.Ui.gui_screen_open() {
         m.ui.open = true
@@ -423,6 +430,7 @@ pub fn Synapse.tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mi
     } else {
         false
     }
+    if m.talk == .Idle && !screen_open && m.orbs.aimed != 0u64 { m.select_agent(m.orbs.aimed) }
     let now_ns: u64 = marrow.Core.monotonic_ns()
     match m.talk.step_ex(down, pressed, screen_open, typing, now_ns, marrow.Mic.mic_state()) {
         .Rest => {},
@@ -545,6 +553,8 @@ pub fn on_client_command() needs { marrow.Core, marrow.Mic, marrow.Save, marrow.
                     chat("§c[synapses] unknown busy mode '${mode}'. Use queue or steer (interrupt).")
                 }
             },
+            .LookShow => chat("§a[synapses] §fagents appear as: §b${m.ui.look.label()}§f. Use §f/synapses look npc§f or §f/synapses look orb"),
+            .LookSet { look } => m.set_look(look),
             .Prompt { text } => m.send_prompt(text),
             .PromptThread { id, text } => {
                 if !m.contacts[m.selected].threads.switch_to(id) {
@@ -613,7 +623,7 @@ pub fn on_client_command() needs { marrow.Core, marrow.Mic, marrow.Save, marrow.
 }
 
 /// Push-to-talk, double-tap hands-free, Studio hotkey (`J`), and state sync.
-pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Save, marrow.Ui, marrow.Net } {
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Mic, marrow.Save, marrow.Ui, marrow.Net, marrow.WorldRead } {
     with_client_state(|mut m: Synapse| { m.tick() })
 }
 
@@ -659,6 +669,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Mic, marrow.Save, marrow.Ui, marr
                 .SendPrompt { text } => m.send_prompt(text),
                 .CancelJob => m.cancel_active(),
                 .SetBusyMode { mode } => m.set_busy_mode(mode),
+                .SetLook { look } => m.set_look(look),
                 .NewThread { title } => m.create_thread(title),
                 .SwitchThread { id } => m.switch_thread(id),
                 .NewStage { preset } => {
@@ -703,9 +714,8 @@ pub fn on_config_reload() needs { marrow.Core } {
 /// Consume a right-click only on a tracked local agent. No chat text goes to the server.
 pub fn on_entity_interact() needs { marrow.Core, marrow.Net, marrow.WorldRead } {
     let .Some(ev) = marrow.WorldRead.entity_interact_event() else { return }
-    if ev.kind != marrow.ENTITY_INTERACT_EV_INTERACT_ON || ev.target_type_hash != mannequin_type() { return }
-    let .Some(owner) = marrow.WorldRead.player_uuid(marrow.LOCAL_PLAYER_ID) else { return }
-    if marrow.WorldRead.player_uuid(ev.player_id) != .Some(owner) { return }
+    if ev.kind != marrow.ENTITY_INTERACT_EV_INTERACT_ON || (ev.target_type_hash != mannequin_type() && ev.target_type_hash != orb_type()) { return }
+    if !is_owner(ev.player_id) { return }
     with_server_state(|mut st: ServerState| {
         for i in 0u64..st.npcs.len() {
             if st.npcs[i].owns(ev.target_id) {
@@ -744,7 +754,7 @@ pub fn on_command_exec() needs { marrow.Core, marrow.Net, marrow.WorldRead, marr
 }
 
 /// Server-side tick: drains client stage/builder net requests and advances chunked mega-builds.
-pub fn on_server_tick() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
+pub fn on_server_tick() needs { marrow.Core, marrow.Net, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
     with_server_state(|mut st: ServerState| {
         st.tick_count += 1u64
         st.tick_npcs()

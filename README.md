@@ -72,7 +72,17 @@ The command runs in the selected mod folder. Synapse sends the current request a
 
 Up to eight companions can listen at once. Names are 1 to 16 ASCII letters, digits, underscores or hyphens, starting with a letter. NPCs appear near you in open space and catch up when you move away. A clean disconnect removes the NPC. A lost connection expires after about 12 seconds.
 
-The first agent is selected automatically. Right-click a mannequin or use **Next agent** in Studio to switch. Typed requests, voice, status and cancellation go to the selected agent. Replies return to the original conversation even if you switch while the agent works. An unknown or ambiguous name sends nothing. Use the number above the NPC to disambiguate.
+The first agent is selected automatically. Right-click an agent or use **Next agent** in Studio to switch. Typed requests, voice, status and cancellation go to the selected agent. Replies return to the original conversation even if you switch while the agent works. An unknown or ambiguous name sends nothing. Use the number above the NPC to disambiguate.
+
+Agents are mannequins by default. `/synapses look orb`, or the **Look** button in Studio, turns them into floating orbs instead. The choice is saved to `config/synapse.bcfg`. Look at an orb and hold `R` to talk to that agent without selecting it first. An orb keeps its agent's color and shows what the agent is doing.
+
+| Orb | Meaning |
+| --- | --- |
+| Slow rings | Ready |
+| White ripples running in, swelling with your voice | Listening |
+| Fast amber rings and three motes | Transcribing, working or reloading |
+| Green ripples running out | A reply just arrived |
+| Red and flickering | The last request or build failed |
 
 | Command or key | What it does |
 | --- | --- |
@@ -86,6 +96,7 @@ The first agent is selected automatically. Right-click a mannequin or use **Next
 | Hold `R` | Push-to-talk voice prompt (no duration limit) |
 | Double-tap `R` | Toggle hands-free recording on (works with inventory and menus open); tap `R` again to stop and send |
 | `/synapses busy [queue\|steer]` | Show or persist how prompts behave while an agent is busy (`queue` waits for next turn; `steer` interrupts and steers) |
+| `/synapses look [npc\|orb]` | Show or persist how agents appear |
 | `/synapses new [title]` | Start a new conversation thread and switch to it |
 | `/synapses thread [id\|name]` | List threads or switch to one (prints recent context in chat) |
 | `/synapses history` | Show recent messages from the active thread in Minecraft chat |

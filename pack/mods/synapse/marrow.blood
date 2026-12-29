@@ -5,7 +5,7 @@ Mod {
     side: .Both
     sdk: "^0.3.8"
     mc: ["26.4.1"]
-    caps: [.Input, .Hud, .Mic, .Net, .Save, .WorldRead, .WorldWrite]
-    hooks: [.Shutdown, .ClientCommand, .ClientTick, .Input, .Hud2d, .ConfigReload, .ServerTick, .CommandExec, .EntityInteract, .PlayerLeave]
+    caps: [.Input, .Hud, .Render, .Mic, .Net, .Save, .WorldRead, .WorldWrite]
+    hooks: [.Shutdown, .ClientCommand, .ClientTick, .Input, .Hud2d, .WorldRenderInstanced, .ConfigReload, .ServerTick, .CommandExec, .EntityInteract, .PlayerLeave]
     deps: ["echo"]
 }

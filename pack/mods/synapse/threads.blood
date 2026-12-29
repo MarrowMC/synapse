@@ -202,28 +202,29 @@ pub fn ThreadDeck.sync_list(mut deck: ThreadDeck, encoded: str) {
     }
 }
 
-/// Applies a companion reply sync string: `"<seq>|<thread_id>|<role>|<text>"`.
-pub fn ThreadDeck.sync_reply(mut deck: ThreadDeck, encoded: str) {
+/// Applies a companion reply sync string: `"<seq>|<thread_id>|<role>|<text>"`. Returns the role of a new message.
+pub fn ThreadDeck.sync_reply(mut deck: ThreadDeck, encoded: str) -> Option<MsgRole> {
     let raw: str = encoded.trim()
-    if raw == "" { return }
+    if raw == "" { return .None }
     let p1: u64 = raw.find("|") ?? raw.len()
-    if p1 == raw.len() { return }
-    let .Some(seq32) = parse_u32_ascii(raw[0u64..p1]) else { return }
+    if p1 == raw.len() { return .None }
+    let .Some(seq32) = parse_u32_ascii(raw[0u64..p1]) else { return .None }
     let seq: u64 = seq32.to_u64()
-    if seq == 0u64 || seq <= deck.last_reply_seq { return }
+    if seq == 0u64 || seq <= deck.last_reply_seq { return .None }
     let r1: str = raw[p1 + 1u64..].clone()
     let p2: u64 = r1.find("|") ?? r1.len()
-    if p2 == r1.len() { return }
-    let .Some(tid) = parse_u32_ascii(r1[0u64..p2]) else { return }
+    if p2 == r1.len() { return .None }
+    let .Some(tid) = parse_u32_ascii(r1[0u64..p2]) else { return .None }
     let r2: str = r1[p2 + 1u64..].clone()
     let p3: u64 = r2.find("|") ?? r2.len()
-    if p3 == r2.len() { return }
+    if p3 == r2.len() { return .None }
     let role_s: str = r2[0u64..p3].clone()
     let body: str = r2[p3 + 1u64..].clone()
-    if body == "" { return }
+    if body == "" { return .None }
     let role: MsgRole = if role_s == "agent" { .Agent } else if role_s == "player" { .Player } else { .System }
     deck.last_reply_seq = seq
     deck.push_msg(tid, role, body)
+    .Some(role)
 }
 
 /// Lowercases ASCII letters without allocating on empty strings.

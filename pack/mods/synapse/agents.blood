@@ -19,7 +19,7 @@ pub fn Presence.pid(p: Presence) -> u32 {
     match p { .Away { .. } => 0u32, .Here { pid, .. } => pid }
 }
 
-/// Name displayed on the mannequin and in chat.
+/// Name displayed in the world and in chat.
 pub fn Presence.label(p: Presence) -> str {
     match p { .Away { .. } => "No agent", .Here { name, .. } => name.clone() }
 }
@@ -72,13 +72,15 @@ pub struct Contact {
     pub threads: ThreadDeck
     /// Text saved when the player selects another agent.
     pub draft: str
+    /// This listener's orb.
+    pub orb: Orb
 }
 
 /// Start with an empty local roster.
 pub fn contacts_new() -> Vec<Contact> {
     let contacts: Vec<Contact> = Vec.with_capacity<Contact>(MAX_AGENTS + 1u64)
     for _ in 0u64..MAX_AGENTS + 1u64 {
-        contacts.push(Contact { presence: .Away { last: "" }, threads: ThreadDeck.new(), draft: "" })
+        contacts.push(Contact { presence: .Away { last: "" }, threads: ThreadDeck.new(), draft: "", orb: Orb.new() })
     }
     contacts
 }
@@ -161,6 +163,7 @@ pub fn Synapse.sync_agents(mut m: Synapse, dirty: bool) needs { marrow.Core, mar
             }
             m.contacts[i].threads = ThreadDeck.new()
             m.contacts[i].draft = ""
+            m.contacts[i].orb = Orb.new()
             if pid != 0u32 {
                 chat("§a[synapses] §f${m.contacts[i].presence.label()} joined. §7Right-click or use /synapses @${i}")
                 if m.ui.busy_mode != .Queue {
@@ -181,7 +184,10 @@ pub fn Synapse.sync_agents(mut m: Synapse, dirty: bool) needs { marrow.Core, mar
             } else {
                 m.contacts[i].threads.sync_list(marrow.Core.cfg_get_str("synapse.${pid}.threads", ""))
             }
-            m.contacts[i].threads.sync_reply(marrow.Core.cfg_get_str("synapse.${pid}.reply", ""))
+            m.contacts[i].orb.status = AgentStatus.parse(marrow.Core.cfg_get_str("synapse.${pid}.status", ""))
+            if m.contacts[i].threads.sync_reply(marrow.Core.cfg_get_str("synapse.${pid}.reply", "")) is .Some(role) {
+                m.contacts[i].orb.heard = .Some(role)
+            }
         }
     }
     if !any_before && first != 0u64 { m.select_agent(first) }
