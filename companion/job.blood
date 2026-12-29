@@ -1,28 +1,59 @@
-/// What `synapsed` is doing, and what each thing that happens makes it do next.
+/// What `synapsed` is doing, and how incoming prompts are handled while busy.
 namespace synapsed
 
-/// The one job at a time.
+/// How new player messages are handled while the agent is busy.
+@derive(Copy, Eq)
+pub enum BusyMode {
+    /// Wait for the active turn to finish and run queued messages in FIFO order.
+    Queue,
+    /// Interrupt and steer the active turn immediately with the new message.
+    Interrupt,
+}
+
+/// Config value for `BusyMode`.
+pub fn BusyMode.key(m: BusyMode) -> str {
+    match m {
+        .Queue => "queue",
+        .Interrupt => "interrupt",
+    }
+}
+
+/// Parses a `BusyMode` string (`queue`, `interrupt`, `steer`).
+pub fn BusyMode.parse(raw: str) -> Option<BusyMode> {
+    let s: str = raw.trim()
+    if s == "queue" || s == "Queue" || s == "QUEUE" || s == "wait" { return .Some(.Queue) }
+    if s == "interrupt" || s == "Interrupt" || s == "INTERRUPT" || s == "steer" || s == "Steer" || s == "STEER" {
+        return .Some(.Interrupt)
+    }
+    .None
+}
+
+/// Active agent turn state.
 @derive(Copy, Eq)
 pub enum Job {
     /// Waiting for the player.
     Idle,
-    /// Turning a recording into text.
-    Hearing { thread: u32 },
-    /// The agent has a prompt.
+    /// The agent is working on `thread`.
     Working { thread: u32 },
+}
+
+/// One queued player prompt waiting for the active turn to finish.
+pub struct QueuedPrompt {
+    /// Target thread ID.
+    pub thread: u32
+    /// Prompt text.
+    pub text: str
 }
 
 /// Something that happened.
 pub enum Event {
-    /// The player typed a prompt.
+    /// The player typed or transcribed a prompt.
     Prompt { thread: u32, text: str }
-    /// The player let go of the talk key after `ms` of sound.
-    Spoke { thread: u32, ms: u64 }
-    /// The player wants it to stop.
+    /// The player wants to cancel the active turn and clear any queued prompts.
     Cancel
     /// The player asks what is going on.
     Status
-    /// The running child ended. `text` is what it printed, or why it failed.
+    /// The running turn ended. `text` is what it printed, or why it failed.
     Ended { ok: bool, text: str }
 }
 
@@ -30,19 +61,17 @@ pub enum Event {
 pub enum Do {
     /// Nothing.
     Rest
-    /// Transcribe the recording.
-    Hear
-    /// Give the agent this prompt.
-    Ask { prompt: str }
-    /// Kill the running child.
+    /// Give the agent this prompt (`interrupted = true` means stop the active turn first).
+    Ask { thread: u32, prompt: str, interrupted: bool }
+    /// Kill the running turn.
     Kill
 }
 
-/// One step: the action, and a line for the player (`""` for none).
+/// One step: the action, and lines for the player (`""` for none).
 pub struct Step {
     /// What to do.
     pub act: Do
-    /// Line for the chat.
+    /// Line for chat.
     pub chat: str
     /// Line above the hotbar.
     pub bar: str
@@ -50,62 +79,111 @@ pub struct Step {
 
 /// Shorter recordings are a tapped key.
 pub const MIN_SPEECH_MS: u64 = 300u64
+/// Maximum prompts held in the FIFO busy queue before rejecting with a visible notice.
+pub const MAX_QUEUED_PROMPTS: u64 = 64u64
+
+/// Pure job state machine with FIFO queue and interrupt/steer support. Never drops messages.
+pub struct JobQueue {
+    /// Active turn state.
+    pub job: Job
+    /// Busy handling policy (`Queue` vs `Interrupt`).
+    pub mode: BusyMode
+    /// Queued prompts waiting behind the active turn (FIFO order).
+    pub queued: Vec<QueuedPrompt>
+}
+
+/// Starts idle in `mode` with an empty queue.
+pub fn JobQueue.new(mode: BusyMode = .Queue) -> JobQueue {
+    JobQueue { job: .Idle, mode, queued: Vec.new<QueuedPrompt>() }
+}
+
+/// Number of queued prompts waiting behind the active turn.
+pub fn JobQueue.queued_len(jq: JobQueue) -> u64 { jq.queued.len() }
 
 /// A turn stays on its original thread even if the player switches while the agent works.
 pub fn Job.destination(job: Job, selected: u32) -> u32 {
     match job {
         .Idle => selected,
-        .Hearing { thread } => thread,
         .Working { thread } => thread,
     }
 }
 
-/// Moves the job along.
-pub fn Job.step(mut job: Job, ev: Event) -> Step {
-    match (job, ev) {
+/// Advances the job state machine. Messages arriving while busy are never dropped:
+/// they either queue in FIFO order (`BusyMode.Queue`) or interrupt/steer (`BusyMode.Interrupt`).
+pub fn JobQueue.step(mut jq: JobQueue, ev: Event) -> Step {
+    match (jq.job, ev) {
         (.Idle, .Prompt { thread, text }) => {
-            job = .Working { thread }
-            Step { act: .Ask { prompt: text.clone() }, chat: "", bar: "§eworking" }
+            jq.job = .Working { thread }
+            Step { act: .Ask { thread, prompt: text.clone(), interrupted: false }, chat: "", bar: "§eworking" }
         },
-        (.Idle, .Spoke { thread, ms }) => {
-            if ms < MIN_SPEECH_MS { return Step { act: .Rest, chat: "", bar: "§7hold the key while you talk" } }
-            job = .Hearing { thread }
-            Step { act: .Hear, chat: "", bar: "§etranscribing" }
+        (.Working { .. }, .Prompt { thread, text }) => match jq.mode {
+            .Queue => {
+                if jq.queued.len() >= MAX_QUEUED_PROMPTS {
+                    return Step {
+                        act: .Rest,
+                        chat: "§cqueue full (${MAX_QUEUED_PROMPTS}), wait or /synapses cancel",
+                        bar: "§cqueue full",
+                    }
+                }
+                jq.queued.push(QueuedPrompt { thread, text: text.clone() })
+                let n: u64 = jq.queued.len()
+                Step {
+                    act: .Rest,
+                    chat: "§7queued (#${n}): §f${tidy(text, 96u64)}",
+                    bar: "§equeued (${n})",
+                }
+            },
+            .Interrupt => {
+                jq.job = .Working { thread }
+                Step {
+                    act: .Ask { thread, prompt: text.clone(), interrupted: true },
+                    chat: "§einterrupting to steer with new message",
+                    bar: "§esteering",
+                }
+            },
         },
-        (_, .Prompt { .. }) | (_, .Spoke { .. }) =>
-            Step { act: .Rest, chat: "§7still busy, §f/synapses cancel§7 stops it", bar: "" },
-        (.Idle, .Cancel) | (.Idle, .Status) => Step { act: .Rest, chat: "", bar: "§7idle" },
-        (_, .Cancel) => {
-            job = .Idle
-            Step { act: .Kill, chat: "", bar: "§7cancelled" }
+        (.Idle, .Cancel) => {
+            if jq.queued.len() == 0u64 { return Step { act: .Rest, chat: "", bar: "§7idle" } }
+            let cleared: u64 = jq.queued.len()
+            jq.queued.clear()
+            Step { act: .Rest, chat: "§7cleared ${cleared} queued", bar: "§7cancelled" }
         },
-        (_, .Status) => Step { act: .Rest, chat: "", bar: busy_line(job, 0u64) },
+        (.Working { .. }, .Cancel) => {
+            let cleared: u64 = jq.queued.len()
+            jq.queued.clear()
+            jq.job = .Idle
+            let note: str = if cleared > 0u64 { "§7cancelled (${cleared} queued cleared)" } else { "" }
+            Step { act: .Kill, chat: note, bar: "§7cancelled" }
+        },
+        (_, .Status) => Step { act: .Rest, chat: "", bar: busy_line(jq.job, 0u64, jq.queued.len()) },
         (.Idle, .Ended { .. }) => Step { act: .Rest, chat: "", bar: "" },
-        (_, .Ended { ok: false, text }) => {
-            job = .Idle
-            Step { act: .Rest, chat: "§c${text}", bar: "§cfailed" }
-        },
-        (.Hearing { thread }, .Ended { text, .. }) => {
-            if text == "" {
-                job = .Idle
-                return Step { act: .Rest, chat: "", bar: "§7heard nothing" }
+        (.Working { .. }, .Ended { ok, text }) => {
+            let err_chat: str = if !ok { "§c${text}" } else { "" }
+            if jq.queued.len() > 0u64 {
+                let next: QueuedPrompt = try { jq.queued.remove(0u64)? } catch {
+                    std.NotFound { .. } => {
+                        jq.job = .Idle
+                        return Step { act: .Rest, chat: err_chat, bar: if ok { "§aready" } else { "§cfailed" } }
+                    },
+                }
+                jq.job = .Working { thread: next.thread }
+                let rem: u64 = jq.queued.len()
+                let bar: str = if rem > 0u64 { "§eworking (${rem} queued)" } else { "§eworking" }
+                return Step { act: .Ask { thread: next.thread, prompt: next.text, interrupted: false }, chat: err_chat, bar }
             }
-            job = .Working { thread }
-            Step { act: .Ask { prompt: text.clone() }, chat: "§7you said: §f${text}", bar: "§eworking" }
-        },
-        (.Working { .. }, .Ended { .. }) => {
-            job = .Idle
-            Step { act: .Rest, chat: "", bar: "§aready" }
+            jq.job = .Idle
+            Step { act: .Rest, chat: err_chat, bar: if ok { "§aready" } else { "§cfailed" } }
         },
     }
 }
 
-/// The line above the hotbar while a job runs. The game fades it, so it is sent again and again.
-pub fn busy_line(job: Job, seconds: u64) -> str {
-    let what: str = match job {
-        .Idle => return "",
-        .Hearing { .. } => "transcribing",
-        .Working { .. } => "working",
+/// The line above the hotbar while a job runs.
+pub fn busy_line(job: Job, seconds: u64, queued: u64 = 0u64) -> str {
+    match job {
+        .Idle => "",
+        .Working { .. } => {
+            let q: str = if queued > 0u64 { " §7(${queued} queued)" } else { "" }
+            if seconds == 0u64 { "§eworking${q}" } else { "§eworking §7${seconds}s${q}" }
+        },
     }
-    if seconds == 0u64 { "§e${what}" } else { "§e${what} §7${seconds}s" }
 }

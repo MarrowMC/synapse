@@ -15,6 +15,8 @@ pub struct HudReading {
     pub stage_id: u32
     /// Elapsed seconds for the active job.
     pub elapsed_s: u32
+    /// Number of queued messages waiting behind the current turn.
+    pub queued: u32
     /// Builder progress percentage (`0..=100`, `0` when idle).
     pub build_pct: u32
 }
@@ -91,6 +93,7 @@ pub fn status_color(s: AgentStatus) -> u32 {
     match s {
         .Idle => MC_OK,
         .Listening => MC_RED_HI,
+        .HandsFree => MC_RED_HI,
         .Hearing => MC_WARN,
         .Working => MC_RED_HI,
         .Building => MC_WARN,
@@ -98,13 +101,22 @@ pub fn status_color(s: AgentStatus) -> u32 {
     }
 }
 
+/// Formats seconds as `M:SS` for live recording feedback.
+pub fn format_duration(sec: u32) -> str {
+    let m: u32 = sec / 60u32
+    let s: u32 = sec % 60u32
+    if s < 10u32 { "${m}:0${s}" } else { "${m}:${s}" }
+}
+
 /// Sentence-case status label for an `AgentStatus`.
-pub fn status_label(s: AgentStatus, elapsed_s: u32) -> str {
+pub fn status_label(s: AgentStatus, elapsed_s: u32, queued: u32 = 0u32) -> str {
+    let q_suffix: str = if queued > 0u32 { " · ${queued} queued" } else { "" }
     match s {
         .Idle => "Ready",
-        .Listening => "Listening",
-        .Hearing => if elapsed_s > 0u32 { "Transcribing · ${elapsed_s}s" } else { "Transcribing" },
-        .Working => if elapsed_s > 0u32 { "Working · ${elapsed_s}s" } else { "Working" },
+        .Listening => if elapsed_s > 0u32 { "Recording · ${format_duration(elapsed_s)}" } else { "Recording" },
+        .HandsFree => "Hands-free · ${format_duration(elapsed_s)} · Tap R",
+        .Hearing => if elapsed_s > 0u32 { "Transcribing · ${elapsed_s}s${q_suffix}" } else { "Transcribing${q_suffix}" },
+        .Working => if elapsed_s > 0u32 { "Working · ${elapsed_s}s${q_suffix}" } else { "Working${q_suffix}" },
         .Building => "Reloading",
         .Failed => "Error",
     }
@@ -153,6 +165,29 @@ pub fn ui_text_clipped(id: str, text: str, x: f32, y: f32, w: f32, color: u32) n
     marrow.Ui.pop_clip()
 }
 
+/// Draws a Design Bible chunky pixel scrollbar inside a recessed well and returns the updated scroll offset.
+pub fn ui_scrollbar(id: str, scroll_id: str, track: marrow.Rect, content_h: f32, view_h: f32, scroll: f32) -> f32 needs { marrow.Ui } {
+    let max_scroll: f32 = content_h - view_h
+    if max_scroll <= 0.5f32 || track.h < 10.0f32 || track.w < 4.0f32 { return scroll }
+    let (dragged, ev): (f32, marrow.Interaction) = marrow.Ui.drag_axis(id, "Scroll", scroll, 0.0f32, max_scroll, 0.0f32, true, track)
+    let out: f32 = if ev.held || dragged != scroll {
+        marrow.Ui.set_scroll_offset(scroll_id, dragged)
+        dragged
+    } else {
+        scroll
+    }
+    ui_fill(track.x, track.y, track.w, track.h, MC_WELL_LO)
+    let ratio: f32 = std.num.clamp(view_h / content_h, 0.0f32, 1.0f32)
+    let thumb_h: f32 = std.num.clamp(std.f32.floor(track.h * ratio), 10.0f32, track.h)
+    let travel: f32 = track.h - thumb_h
+    let frac: f32 = std.num.clamp(out / max_scroll, 0.0f32, 1.0f32)
+    let thumb_y: f32 = track.y + std.f32.floor(travel * frac)
+    let face: u32 = if ev.held || ev.hovered { MC_BTN_HOV } else { MC_BTN }
+    let hi: u32 = if ev.held || ev.hovered { MC_INK } else { MC_BTN_HI }
+    ui_bevel(track.x, thumb_y, track.w, thumb_h, face, hi, MC_BTN_LO)
+    out
+}
+
 /// Renders a quiet Jade/F3 overlay plate ONLY while Synapse is live (listening, working,
 /// reloading, errored, or building). Stays invisible during idle gameplay so Minecraft leads.
 pub fn StudioUi.draw_hud_dock(mut ui: StudioUi, contact: Contact, stages: StageDeck) needs { marrow.Ui } {
@@ -171,13 +206,14 @@ pub fn StudioUi.draw_hud_dock(mut ui: StudioUi, contact: Contact, stages: StageD
         thread_id: contact.threads.active_id,
         stage_id: stages.active_id,
         elapsed_s: ui.elapsed_s,
+        queued: ui.queued_count,
         build_pct: pct,
     }
     let cur: HudReading = match ui.hud_signal.take() {
         .Some(sig) => {
             let _: bool = sig.sample(ui.frame, || .Some(reading))
             let val: HudReading = if sig.read(ui.frame) is .Some(v) {
-                HudReading { status: v.status, thread_id: v.thread_id, stage_id: v.stage_id, elapsed_s: v.elapsed_s, build_pct: v.build_pct }
+                HudReading { status: v.status, thread_id: v.thread_id, stage_id: v.stage_id, elapsed_s: v.elapsed_s, queued: v.queued, build_pct: v.build_pct }
             } else {
                 reading
             }
@@ -191,11 +227,13 @@ pub fn StudioUi.draw_hud_dock(mut ui: StudioUi, contact: Contact, stages: StageD
     let safe: echo.Insets = echo.Insets { left: 8.0f32, top: 8.0f32, right: 8.0f32, bottom: 48.0f32 }
     let label: str = if has_build {
         "${ui.build_name} · ${cur.build_pct}%"
+    } else if cur.status == .HandsFree || cur.status == .Listening {
+        "${contact.presence.label()} · ${status_label(cur.status, cur.elapsed_s, cur.queued)}"
     } else {
-        "${contact.presence.label()} · ${status_label(cur.status, cur.elapsed_s)} · ${contact.threads.active_title()}"
+        "${contact.presence.label()} · ${status_label(cur.status, cur.elapsed_s, cur.queued)} · ${contact.threads.active_title()}"
     }
     let tw: f32 = marrow.Ui.measure_text(label, 0u8, 1.0f32, 0u8)
-    let w: f32 = std.num.min(220.0f32, std.num.max(120.0f32, std.f32.ceil(tw) + 24.0f32))
+    let w: f32 = std.num.min(268.0f32, std.num.max(120.0f32, std.f32.ceil(tw) + 24.0f32))
     let h: f32 = if has_build { 26.0f32 } else { 18.0f32 }
     let panel: echo.Panel = echo.Panel { width: w, height: h, min_width: 112.0f32, min_height: h }
     let widget: echo.Widget = match ui.hud_profile {

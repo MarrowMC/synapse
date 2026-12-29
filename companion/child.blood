@@ -1,8 +1,8 @@
 /// A program running next to the loop, never blocking it.
 namespace synapsed
 
-/// Most output kept from one program.
-priv const MOST_OUTPUT: u64 = 1_048_576u64
+/// Most output kept from one program (also used as the transcript budget for long voice STT).
+pub const MOST_OUTPUT: u64 = 1_048_576u64
 // A program that ended may leave a helper holding its pipes. Its last words get this long.
 priv const LAST_WORDS_NS: u64 = 250_000_000u64
 
@@ -97,11 +97,16 @@ pub fn Child.stop(move c: Child) needs { std.sys.Process } {
     std.sys.IoChild.abort(move io)
 }
 
-/// Its answer as one chat line: stdout, or stderr when it said nothing there or failed quietly.
-pub fn Child.answer(c: Child, exit: std.sys.Exit) -> Event {
+/// Its answer folded to at most `max_bytes`: stdout, or stderr when it failed quietly.
+pub fn Child.answer_bounded(c: Child, exit: std.sys.Exit, max_bytes: u64) -> Event {
     let ok: bool = exit is .Code { code: 0u8 }
-    let out: str = tidy(std.text.from_utf8_lossy(c.out.view_of()), REPLY_BYTES)
+    let out: str = tidy(std.text.from_utf8_lossy(c.out.view_of()), max_bytes)
     if ok || out != "" { return .Ended { ok, text: out } }
     let err: str = tidy(std.text.from_utf8_lossy(c.err.view_of()), REPLY_BYTES)
     .Ended { ok, text: if err != "" { err } else { "the program failed without saying why" } }
+}
+
+/// Its answer as one chat line: stdout, or stderr when it said nothing there or failed quietly.
+pub fn Child.answer(c: Child, exit: std.sys.Exit) -> Event {
+    c.answer_bounded(exit, REPLY_BYTES)
 }

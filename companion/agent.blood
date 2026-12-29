@@ -54,6 +54,10 @@ pub struct PlayerPrompt {
     pub thread_id: u32
     /// Title at the time of the request.
     pub title: str
+    /// External thread ID (e.g. T3 Code thread ID), or empty for local threads.
+    pub external_thread_id: str
+    /// True when this prompt interrupted and steered an active turn.
+    pub interrupted: bool
     /// In-game workspace.
     pub stage: str
     /// Typed or transcribed instruction.
@@ -62,7 +66,9 @@ pub struct PlayerPrompt {
 
 /// The prompt for a command's stdin or an open agent's wait_for_player call.
 pub fn PlayerPrompt.brief(p: PlayerPrompt, history: str) -> str {
-    "The Minecraft player is speaking to ${p.agent} through Synapse.\nMarrow mod folder: ${p.mod_dir}\nThread #${p.thread_id}: ${p.title}\nStage: ${p.stage}\nAnswer questions directly. For requested changes, continue your work on this mod in this session. Reply in one or two short plain sentences.\n\n${history}Current request:\n${p.text}\n"
+    let ext: str = if p.external_thread_id != "" { "T3 Code thread: ${p.external_thread_id}\n" } else { "" }
+    let steer: str = if p.interrupted { "Note: This message interrupts and steers your previous in-progress turn.\n" } else { "" }
+    "The Minecraft player is speaking to ${p.agent} through Synapse.\nMarrow mod folder: ${p.mod_dir}\nThread #${p.thread_id}: ${p.title}\n${ext}Stage: ${p.stage}\n${steer}Answer questions directly. For requested changes, continue your work on this mod in this session. Reply in one or two short plain sentences.\n\n${history}Current request:\n${p.text}\n"
 }
 
 /// Most of a chat message the game accepts, less the prefix.

@@ -2,7 +2,7 @@
 namespace synapsed
 
 /// Maximum threads kept in memory.
-pub const MAX_THREADS: u64 = 32u64
+pub const MAX_THREADS: u64 = 128u64
 
 /// One conversation thread between the player and their coding agent.
 pub struct Thread {
@@ -10,6 +10,10 @@ pub struct Thread {
     pub id: u32
     /// Display title shown in chat and Synapse Studio.
     pub title: str
+    /// External thread ID (e.g. T3 Code thread ID), or empty for local threads.
+    pub external_id: str
+    /// Whether this thread originated from T3 Code.
+    pub is_t3: bool
     priv pending: str
     priv recent: Vec<str>
     /// Number of exchanges recorded on this thread.
@@ -31,7 +35,7 @@ pub struct ThreadStore {
 /// Starts with one default `"Main"` thread.
 pub fn ThreadStore.new() -> ThreadStore {
     let items: Vec<Thread> = Vec.new<Thread>()
-    items.push(Thread { id: 1u32, title: "Main", pending: "", recent: Vec.new<str>(), turns: 0u32 })
+    items.push(Thread { id: 1u32, title: "Main", external_id: "", is_t3: false, pending: "", recent: Vec.new<str>(), turns: 0u32 })
     ThreadStore { items: move items, active_id: 1u32, next_id: 2u32, reply_seq: 0u64 }
 }
 
@@ -47,9 +51,17 @@ priv fn strip_ctx_prefix(raw: str) -> str {
 priv fn clean_thread_title(raw: str, id: u32) -> str {
     let t: str = tidy(strip_ctx_prefix(raw), 28u64)
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let prev_sp: bool = false
     for i in 0u64..t.len() {
         let b: u8 = t.byte(i)
-        if b == '|' || b == ';' || b == ':' { out.push_byte(' ') } else { out.push_byte(b) }
+        let ch: u8 = if b == '|' || b == ';' || b == ':' { ' ' } else { b }
+        if ch == ' ' {
+            if !prev_sp && out.len() > 0u64 { out.push_byte(' ') }
+            prev_sp = true
+        } else {
+            out.push_byte(ch)
+            prev_sp = false
+        }
     }
     let s: str = out.into_str_lossy().trim()
     if s == "" { "Thread #${id}" } else { s }
@@ -61,6 +73,44 @@ pub fn ThreadStore.index_of(store: ThreadStore, id: u32) -> Option<u64> {
         if store.items[i].id == id { return .Some(i) }
     }
     .None
+}
+
+/// Finds a thread index by its external thread ID.
+pub fn ThreadStore.index_of_external(store: ThreadStore, external_id: str) -> Option<u64> {
+    if external_id == "" { return .None }
+    for i in 0u64..store.items.len() {
+        if store.items[i].external_id == external_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Adds or updates an external thread (e.g. a T3 Code thread) without changing `active_id`.
+/// Returns `(id, changed)`.
+pub fn ThreadStore.upsert_external(mut store: ThreadStore, external_id: str, raw_title: str, is_t3: bool) -> (u32, bool) {
+    let eid: str = external_id.trim()
+    if eid == "" { return (0u32, false) }
+    if store.index_of_external(eid) is .Some(idx) {
+        let id: u32 = store.items[idx].id
+        let title: str = clean_thread_title(raw_title, id)
+        let changed: bool = store.items[idx].title != title || store.items[idx].is_t3 != is_t3
+        if changed {
+            store.items[idx].title = title
+            store.items[idx].is_t3 = is_t3
+        }
+        return (id, changed)
+    }
+    if store.items.len() >= MAX_THREADS { return (0u32, false) }
+    let id: u32 = store.next_id
+    store.next_id += 1u32
+    let title: str = clean_thread_title(raw_title, id)
+    store.items.push(Thread { id, title, external_id: eid, is_t3, pending: "", recent: Vec.new<str>(), turns: 0u32 })
+    (id, true)
+}
+
+/// Returns the external ID for thread `id`, or `""` for local Synapse threads.
+pub fn ThreadStore.external_id(store: ThreadStore, id: u32) -> str {
+    if store.index_of(id) is .Some(idx) { return store.items[idx].external_id.clone() }
+    ""
 }
 
 /// Creates a new thread (or uses `requested_id` if non-zero and unused) and switches to it.
@@ -82,7 +132,7 @@ pub fn ThreadStore.create(mut store: ThreadStore, requested_id: u32, raw_title: 
         nid
     }
     let title: str = clean_thread_title(raw_title, id)
-    store.items.push(Thread { id, title, pending: "", recent: Vec.new<str>(), turns: 0u32 })
+    store.items.push(Thread { id, title, external_id: "", is_t3: false, pending: "", recent: Vec.new<str>(), turns: 0u32 })
     store.active_id = id
     id
 }
@@ -132,18 +182,25 @@ pub fn ThreadStore.note_prompt(mut store: ThreadStore, id: u32, text: str) {
     }
 }
 
-/// Encodes the thread list for this listener, capped to 250 bytes.
-pub fn ThreadStore.encode_list(store: ThreadStore) -> str {
+/// Encodes all threads into `<= 250`-byte pages so every thread fits Marrow's `POST /config` limit.
+pub fn ThreadStore.encode_pages(store: ThreadStore) -> Vec<str> {
+    let pages: Vec<str> = Vec.new<str>()
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     for i in 0u64..store.items.len() {
         let th: Thread = store.items[i]
-        let entry: str = "${th.id}:${th.title}"
+        let entry: str = if th.is_t3 { "${th.id}:t3:${th.title}" } else { "${th.id}:${th.title}" }
         let extra: u64 = entry.len() + (if b.len() > 0u64 { 1u64 } else { 0u64 })
-        if b.len() + extra > 250u64 { break }
+        if b.len() > 0u64 && b.len() + extra > 250u64 {
+            pages.push(b.into_str_lossy())
+            b = std.bytes.Bytes.new()
+        }
         if b.len() > 0u64 { b.push_byte(';') }
         b.push_str(entry)
     }
-    b.into_str_lossy()
+    if b.len() > 0u64 || pages.len() == 0u64 {
+        pages.push(b.into_str_lossy())
+    }
+    pages
 }
 
 /// Encodes a reply sync payload for this listener, capped to 250 bytes.
@@ -162,7 +219,8 @@ pub fn ThreadStore.describe(store: ThreadStore) -> str {
     for i in 0u64..store.items.len() {
         let th: Thread = store.items[i]
         let star: str = if th.id == store.active_id { "*" } else { " " }
-        b.push_str("${star} #${th.id}: ${th.title} (turns=${th.turns})\n")
+        let tag: str = if th.is_t3 { " [T3:${th.external_id}]" } else { "" }
+        b.push_str("${star} #${th.id}: ${th.title}${tag} (turns=${th.turns})\n")
     }
     b.into_str_lossy()
 }

@@ -19,7 +19,7 @@ The companion talks to Marrow's control server on `127.0.0.1` using `<game>/.mar
 3. The client and integrated server read the same config in separate state domains. A changed pulse renews the slot for 12 seconds. Clearing it disconnects immediately. Re-reading a stale value cannot renew it. The client keeps a thread deck and a draft per listener. A replacement process gets a fresh deck.
 4. The server spawns a named vanilla mannequin in open space. It checks distance and facing twice per second and on registration changes. It moves the NPC when the player travels more than eight blocks. A mod-scoped marker distinguishes an orphan reloaded with a chunk from a player-made mannequin, even one with the same name.
 5. The server checks the interacting player's UUID and the tracked entity before sending `talk|slot|pid` to the owner. The client checks the slot still belongs to that process before opening Studio. No player text or audio travels in this packet.
-6. `synapse.<pid>.threads`, `.reply` and `.status` update each listener's conversation independently. Replies also use `POST /act` with `local_msg` for local chat. Stages and builds belong to the shared world.
+6. `synapse.<pid>.tp` / `synapse.<pid>.t.<n>` (paginated thread lists, including synced T3 Code threads), `.reply` and `.status` update each listener's conversation independently. Replies also use `POST /act` with `local_msg` for local chat. Client busy-mode preference (`queue` vs `interrupt`) persists in `config/synapse.bcfg`. Stages and builds belong to the shared world.
 
 ## Mod layout (`pack/mods/synapse` + `pack/mods/echo`)
 
@@ -33,7 +33,8 @@ The companion talks to Marrow's control server on `127.0.0.1` using `<game>/.mar
 | `builder.blood` | Dedicated mega-structure engine: 8 presets, Echo Blueprint previews, declarative spec DSL, chunked tick-paced `WorldWrite` queue, rotation, and undo |
 | `hud.blood` | Minimalist Marrow Design Bible live activity plate (`Widget`, `HudProfile`, `Signal`, hidden when idle) and shared deepslate primitives |
 | `studio_ui.blood` | Tactile neutral-deepslate Synapse panel (`Panel`, `Insets`, `Blueprint`, `Ui.item`) with scrollable thread chat, Stages, and Build tabs |
-| `lib.blood` | Marrow hooks, push-to-talk state machine and client/server `Net` bridge |
+| `talk.blood` | Push-to-talk and double-tap `R` hands-free state machine (`Talk`, `TalkDo`) |
+| `lib.blood` | Marrow hooks, persisted busy-mode config sync and client/server `Net` bridge |
 | `server.blood` | Server execution of stage and build operations |
 
 ### Mod to companion (`Core.dev_emit`)
@@ -51,6 +52,7 @@ The Marrow event tag is the addressed companion's process ID. Byte zero of the p
 | 7 thread switch | `<thread_id>` |
 | 8 stage op | `stage_new\|stage_tp\|stage_reset\|stage_clear\|stage_env\|...` |
 | 9 build op | `build_preset\|build_spec\|build_undo\|...` |
+| 10 config | `busy_mode\|queue` or `busy_mode\|interrupt` |
 
 ### Dedicated Builder and Workspace Stages
 
@@ -63,14 +65,16 @@ The Marrow event tag is the addressed companion's process ID. Byte zero of the p
 | File | Role |
 | --- | --- |
 | `presence.blood` | NPC name validation and exclusive slot locks |
-| `threads.blood` | Thread titles, reply sequence and up to four completed exchanges per thread for stdin agents |
+| `threads.blood` | Thread titles, external T3 Code thread IDs, paginated config sync, reply sequence and recent CLI exchanges |
+| `t3.blood` | Read-only local T3 Code thread discovery from `statev2.sqlite` |
 | `stages.blood` | Workspace stage registry and scene environment commands |
 | `builder.blood` | JSON build primitive validator and declarative spec compiler |
-| `job.blood` | Pure job state machine (`Idle`, `Hearing`, `Working`) |
+| `job.blood` | Pure job state machine with FIFO `Queue` and `Interrupt`/steer modes (`JobQueue`, `BusyMode`) |
 | `agent.blood` | Agent CLI invocation, prompt framing, and output sanitization |
 | `child.blood` | Non-blocking child process runner |
-| `game.blood` | Marrow control server client (`/dev-events`, `/act`, `/config`) and WAV writer |
+| `game.blood` | Marrow control server client (`/dev-events`, `/act`, `/config`) and O(1)-memory streaming `WavRecorder` (unlimited recording length) |
 | `mcp.blood` | JSON-RPC 2.0 MCP server and MCP Events (`player.prompt`) |
-| `main.blood` | CLI options and main loop |
+| `options.blood` | CLI flag parser and `config/synapse.bcfg` busy-mode loader |
+| `main.blood` | Companion event loop, voice streaming, and MCP dispatch |
 
 An MCP agent stays in its own session. The event and the wait tool include the NPC name, mod folder, thread and stage. A launched command runs in the mod folder and receives its own thread history and current request on stdin. Provider-wide resume flags could attach to another agent's last session in that folder.

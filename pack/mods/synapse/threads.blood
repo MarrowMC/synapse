@@ -2,7 +2,7 @@
 namespace synapse
 
 /// Maximum threads kept in the UI rail.
-pub const MAX_THREADS: u64 = 32u64
+pub const MAX_THREADS: u64 = 128u64
 /// Maximum messages retained per thread.
 pub const MAX_THREAD_MSGS: u64 = 64u64
 
@@ -31,6 +31,8 @@ pub struct Thread {
     pub id: u32
     /// Display title shown in the thread rail and HUD.
     pub title: str
+    /// Whether this thread originates from T3 Code.
+    pub is_t3: bool
     /// Message transcript for this thread.
     pub messages: Vec<ThreadMsg>
 }
@@ -53,9 +55,9 @@ pub fn ThreadDeck.new() -> ThreadDeck {
     let intro: Vec<ThreadMsg> = Vec.new<ThreadMsg>()
     intro.push(ThreadMsg {
         role: .System,
-        text: "Type here, or press Esc and hold R to talk.",
+        text: "Type here, hold R to talk, or double-tap R for hands-free.",
     })
-    items.push(Thread { id: 1u32, title: "Main", messages: move intro })
+    items.push(Thread { id: 1u32, title: "Main", is_t3: false, messages: move intro })
     ThreadDeck { items: move items, active_id: 1u32, next_id: 2u32, last_reply_seq: 0u64 }
 }
 
@@ -94,7 +96,7 @@ pub fn ThreadDeck.create(mut deck: ThreadDeck, title: str) -> u32 {
             let t: Thread = deck.items[i]
             let ms: Vec<ThreadMsg> = Vec.new<ThreadMsg>()
             for k in 0u64..t.messages.len() { ms.push(ThreadMsg { role: t.messages[k].role, text: t.messages[k].text.clone() }) }
-            kept.push(Thread { id: t.id, title: t.title.clone(), messages: move ms })
+            kept.push(Thread { id: t.id, title: t.title.clone(), is_t3: t.is_t3, messages: move ms })
         }
         deck.items = move kept
     }
@@ -103,7 +105,7 @@ pub fn ThreadDeck.create(mut deck: ThreadDeck, title: str) -> u32 {
     let label: str = sanitize_title(title, id)
     let msgs: Vec<ThreadMsg> = Vec.new<ThreadMsg>()
     msgs.push(ThreadMsg { role: .System, text: "New thread started: ${label}" })
-    deck.items.push(Thread { id, title: label, messages: move msgs })
+    deck.items.push(Thread { id, title: label, is_t3: false, messages: move msgs })
     deck.active_id = id
     id
 }
@@ -171,7 +173,7 @@ pub fn ThreadDeck.push_msg(mut deck: ThreadDeck, thread_id: u32, role: MsgRole, 
     deck.items[idx].messages.push(ThreadMsg { role, text: text.clone() })
 }
 
-/// Applies a compact companion thread list sync string: `"1:Main;2:Castle Test"`.
+/// Applies a compact companion thread list sync string: `"1:Main;2:t3:Castle Test"`.
 pub fn ThreadDeck.sync_list(mut deck: ThreadDeck, encoded: str) {
     let raw: str = encoded.trim()
     if raw == "" { return }
@@ -182,15 +184,18 @@ pub fn ThreadDeck.sync_list(mut deck: ThreadDeck, encoded: str) {
         let sep: u64 = entry.find(":") ?? entry.len()
         if sep == entry.len() { continue }
         let .Some(id) = parse_u32_ascii(entry[0u64..sep]) else { continue }
-        let title: str = entry[sep + 1u64..].trim()
+        let rest: str = entry[sep + 1u64..].trim()
+        let is_t3: bool = rest.starts_with("t3:")
+        let title: str = if is_t3 { rest[3u64..].trim() } else { rest }
         if id >= deck.next_id { deck.next_id = id + 1u32 }
         match deck.index_of(id) {
             .Some(idx) => {
                 if title != "" { deck.items[idx].title = title }
+                if is_t3 { deck.items[idx].is_t3 = true }
             },
             .None => {
                 if deck.items.len() < MAX_THREADS {
-                    deck.items.push(Thread { id, title: sanitize_title(title, id), messages: Vec.new<ThreadMsg>() })
+                    deck.items.push(Thread { id, title: sanitize_title(title, id), is_t3, messages: Vec.new<ThreadMsg>() })
                 }
             },
         }

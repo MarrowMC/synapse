@@ -1,0 +1,92 @@
+/// CLI options and persisted config loader for `synapsed`.
+namespace synapsed
+
+/// Command-line usage text.
+pub const CLI_USAGE: str = "synapsed: talk to your coding agent from inside Minecraft\n\nusage:\n  synapsed --agent <claude|codex|cursor|opencode> [options]\n  synapsed [options] -- <program> [args...]    any agent that reads a prompt on stdin\n  synapsed --mcp [options]                     MCP server on stdin and stdout, for an agent that is already open\n\noptions:\n  --name <name>           NPC name, 1-16 letters, digits, _ or -, starting with a letter\n  --game-dir <dir>        the game folder, with .marrow inside (default: .)\n  --mod-dir <dir>         the mod the agent works on (default: .)\n  --stt <program>         prints what is said in a WAV file (default: hex)\n  --busy-mode <mode>      queue (wait for next turn) or interrupt/steer (default: from config or queue)\n  --dev                   also run `marrow dev` on the mod and show reloads in the game\n"
+
+/// What to do with a prompt.
+pub enum Route {
+    /// Run this agent.
+    Run { agent: Agent }
+    /// Hand it to the agent that started this as its MCP server.
+    Mcp
+}
+
+/// The command line, checked.
+pub struct Options {
+    /// The name above this agent in the game.
+    pub name: str
+    /// The game folder.
+    pub game_dir: str
+    /// The mod the agent works on.
+    pub mod_dir: str
+    /// Transcriber program.
+    pub stt: str
+    /// Optional explicit busy-mode override (`Queue` or `Interrupt`).
+    pub busy_mode: Option<BusyMode>
+    /// Whether to run `marrow dev` too.
+    pub dev: bool
+    /// Where prompts go.
+    pub route: Route
+}
+
+/// Reads the command line.
+pub fn parse_options(args: Vec<str>) -> Result<Options, str> {
+    let name: str = ""
+    let game_dir: str = "."
+    let mod_dir: str = "."
+    let stt: str = "hex"
+    let busy_mode: Option<BusyMode> = .None
+    let dev: bool = false
+    let route: Option<Route> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        i += 1u64
+        if a == "--dev" { dev = true
+            continue
+        }
+        let chosen: Option<Route> = if a == "--mcp" { .Some(.Mcp) } else if a == "--" {
+            let argv: Vec<str> = Vec.new<str>()
+            for k in i..args.len() { argv.push(args[k].clone()) }
+            i = args.len()
+            if argv.len() == 0u64 { return .Err("-- needs a program after it") }
+            .Some(.Run { agent: .Custom { argv } })
+        } else { .None }
+        if chosen is .None {
+            if a != "--agent" && a != "--name" && a != "--game-dir" && a != "--mod-dir" && a != "--stt" && a != "--busy-mode" { return .Err("unknown option ${a}") }
+            if i == args.len() { return .Err("${a} needs a value") }
+            let v: str = args[i].clone()
+            i += 1u64
+            if a == "--name" {
+                if !valid_agent_name(v) { return .Err("--name needs 1-16 ASCII letters, digits, _ or -, starting with a letter") }
+                name = v
+            } else if a == "--game-dir" { game_dir = v }
+            else if a == "--mod-dir" { mod_dir = v }
+            else if a == "--stt" { stt = v }
+            else if a == "--busy-mode" {
+                let .Some(bm) = BusyMode.parse(v) else { return .Err("unknown --busy-mode ${v}, use queue or interrupt/steer") }
+                busy_mode = .Some(bm)
+            } else {
+                let .Some(agent) = Agent.named(v) else { return .Err("unknown agent ${v}, use -- to run any program") }
+                chosen = .Some(.Run { agent })
+            }
+        }
+        if chosen is .Some(_) {
+            if route is .Some(_) { return .Err("pick one of --agent, --mcp and --") }
+            route = move chosen
+        }
+    }
+    let .Some(route) = move route else { return .Err("say which agent to use with --agent, --mcp or --") }
+    .Ok(Options { name, game_dir, mod_dir, stt, busy_mode, dev, route })
+}
+
+/// Loads persisted `busy_mode` from `<game_dir>/config/synapse.bcfg`, defaulting to `Queue`.
+pub fn load_persisted_busy_mode(game_dir: str) -> BusyMode needs { std.sys.Fs } {
+    let path: str = std.path.join(std.path.join(game_dir, "config"), "synapse.bcfg")
+    let raw: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .Queue,
+        std.Malformed { .. } => return .Queue,
+    }
+    parse_bcfg_busy_mode(raw) ?? .Queue
+}

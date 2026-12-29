@@ -83,7 +83,9 @@ The first agent is selected automatically. Right-click a mannequin or use **Next
 | `J` or `/synapses` | Open Studio with Chat, Stages and Build tabs |
 | `/synapses <prompt>` | Send a message on the selected agent's active thread |
 | `/synapses #<id> <prompt>` | Switch to thread `#<id>` and send a prompt in one chat command |
-| Hold `R` | Push-to-talk voice prompt, up to a minute |
+| Hold `R` | Push-to-talk voice prompt (no duration limit) |
+| Double-tap `R` | Toggle hands-free recording on (works with inventory and menus open); tap `R` again to stop and send |
+| `/synapses busy [queue\|steer]` | Show or persist how prompts behave while an agent is busy (`queue` waits for next turn; `steer` interrupts and steers) |
 | `/synapses new [title]` | Start a new conversation thread and switch to it |
 | `/synapses thread [id\|name]` | List threads or switch to one (prints recent context in chat) |
 | `/synapses history` | Show recent messages from the active thread in Minecraft chat |
@@ -95,12 +97,12 @@ The first agent is selected automatically. Right-click a mannequin or use **Next
 | `/synapses hud` | Toggle the Echo HUD dock |
 | `/synapses status` / `/synapses cancel` | Check status or cancel the running request |
 
-The HUD stays hidden while idle. In Studio, **+ @here** adds your location to a prompt. **Stop** or `/synapses cancel` stops a launched command. For an open MCP agent it cancels the Synapse request and suppresses the pending reply. The external agent controls its own running tools.
+The HUD stays hidden while idle and stays visible over inventory/menus while recording hands-free. In Studio, the Chat tab shows a scrollable list of all threads (including synced T3 Code threads), a **Busy: Queue / Steer** toggle (saved to `config/synapse.bcfg`), and **+ @here** to insert your location. Messages sent while an agent is busy are never dropped. **Stop** or `/synapses cancel` stops a launched command (or cancels an active hands-free recording). For an open MCP agent it cancels the Synapse request and suppresses the pending reply. The external agent controls its own running tools.
 
 ## MCP tools
 
-- `player.prompt` delivers the request text, agent name, mod folder, thread ID and title, stage and cancellation flag. Use `wait_for_player` for clients without events and `reply` to speak in game.
-- `thread_create`, `thread_list` and `thread_switch` manage that agent's conversations.
+- `player.prompt` delivers the request text, agent name, mod folder, thread ID and title, external T3 Code thread ID, stage, delivery mode, and cancellation flag. Use `wait_for_player` for clients without events and `reply` to speak in game.
+- `thread_create`, `thread_list`, `thread_switch` and `thread_sync` manage that agent's conversations and external T3 Code threads.
 - `stage_create`, `stage_list`, `stage_teleport`, `stage_reset`, `stage_clear` and `stage_set_env` control workspace stages.
 - `build_structure`, `build_undo` and `build_list_presets` operate on the shared world.
 

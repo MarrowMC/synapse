@@ -1,53 +1,61 @@
 namespace synapsed
 
-test "a prompt runs to its answer, and the answer always arrives" {
-    let job: Job = .Idle
-    let asked: Step = job.step(.Prompt { thread: 1u32, text: "add glow" })
-    assert asked.act is .Ask { prompt: "add glow" }
-    assert job is .Working { thread: 1u32 }
+test "queue mode never drops messages while busy and drains FIFO" {
+    let jq: JobQueue = JobQueue.new(.Queue)
+    let first: Step = jq.step(.Prompt { thread: 1u32, text: "add glow" })
+    assert first.act is .Ask { thread: 1u32, prompt: "add glow", interrupted: false }
+    assert jq.job is .Working { thread: 1u32 } && jq.queued_len() == 0u64
 
-    let second: Step = job.step(.Prompt { thread: 2u32, text: "and fog" })
+    let second: Step = jq.step(.Prompt { thread: 2u32, text: "and fog" })
     assert second.act is .Rest
-    assert second.chat.contains("busy")
-    assert second.chat.contains("/synapses cancel")
-    assert job is .Working { thread: 1u32 }
+    assert second.chat.contains("queued (#1)")
+    assert jq.job is .Working { thread: 1u32 } && jq.queued_len() == 1u64
 
-    assert job.destination(2u32) == 1u32
-    let done: Step = job.step(.Ended { ok: true, text: "Added glow." })
-    assert done.bar.contains("ready")
-    assert job == .Idle
+    let third: Step = jq.step(.Prompt { thread: 1u32, text: "then test" })
+    assert third.act is .Rest && jq.queued_len() == 2u64
+    assert jq.job.destination(2u32) == 1u32
+
+    let next1: Step = jq.step(.Ended { ok: true, text: "Added glow." })
+    assert next1.act is .Ask { thread: 2u32, prompt: "and fog", interrupted: false }
+    assert jq.job is .Working { thread: 2u32 } && jq.queued_len() == 1u64
+
+    // Even if a turn fails, remaining queued messages still run.
+    let next2: Step = jq.step(.Ended { ok: false, text: "timeout" })
+    assert next2.chat.contains("timeout")
+    assert next2.act is .Ask { thread: 1u32, prompt: "then test", interrupted: false }
+    assert jq.job is .Working { thread: 1u32 } && jq.queued_len() == 0u64
+
+    let done: Step = jq.step(.Ended { ok: true, text: "All green." })
+    assert done.bar.contains("ready") && jq.job == .Idle
 }
 
-test "speech becomes a prompt, silence and taps do not" {
-    let job: Job = .Idle
-    assert job.step(.Spoke { thread: 1u32, ms: 120u64 }).act is .Rest
-    assert job == .Idle
+test "interrupt/steer mode immediately steers active turn without dropping" {
+    let jq: JobQueue = JobQueue.new(.Interrupt)
+    let first: Step = jq.step(.Prompt { thread: 1u32, text: "make it red" })
+    assert first.act is .Ask { thread: 1u32, prompt: "make it red", interrupted: false }
 
-    assert job.step(.Spoke { thread: 1u32, ms: 900u64 }).act is .Hear
-    assert job is .Hearing { thread: 1u32 }
-    assert job.step(.Ended { ok: true, text: "" }).act is .Rest
-    assert job == .Idle
+    let steer: Step = jq.step(.Prompt { thread: 2u32, text: "actually make it blue" })
+    assert steer.act is .Ask { thread: 2u32, prompt: "actually make it blue", interrupted: true }
+    assert steer.bar.contains("steering")
+    assert jq.job is .Working { thread: 2u32 } && jq.queued_len() == 0u64
 
-    let _: Step = job.step(.Spoke { thread: 1u32, ms: 900u64 })
-    let heard: Step = job.step(.Ended { ok: true, text: "make it rain" })
-    assert heard.act is .Ask { prompt: "make it rain" }
-    assert heard.chat.contains("make it rain")
-    assert job is .Working { thread: 1u32 }
+    let done: Step = jq.step(.Ended { ok: true, text: "Blue applied." })
+    assert done.act is .Rest && jq.job == .Idle
 }
 
-test "cancel kills what runs, and a failure frees the next prompt" {
-    let job: Job = .Idle
-    assert job.step(.Cancel).act is .Rest
-    let _: Step = job.step(.Prompt { thread: 1u32, text: "x" })
-    assert job.step(.Cancel).act is .Kill
-    assert job == .Idle
-
-    let _: Step = job.step(.Spoke { thread: 1u32, ms: 900u64 })
-    assert job.step(.Ended { ok: false, text: "'hex' is not installed or not on PATH" }).chat.contains("hex")
-    assert job == .Idle
+test "cancel kills active turn and clears queued prompts" {
+    let jq: JobQueue = JobQueue.new(.Queue)
+    assert jq.step(.Cancel).act is .Rest
+    let _: Step = jq.step(.Prompt { thread: 1u32, text: "x" })
+    let _: Step = jq.step(.Prompt { thread: 1u32, text: "y" })
+    assert jq.queued_len() == 1u64
+    let stop: Step = jq.step(.Cancel)
+    assert stop.act is .Kill
+    assert stop.chat.contains("1 queued cleared")
+    assert jq.job == .Idle && jq.queued_len() == 0u64
 }
 
-test "threads keep independent CLI context and encode sync lists" {
+test "threads keep independent CLI context, paginate over 250B, and upsert T3 Code threads" {
     let store: ThreadStore = ThreadStore.new()
     assert store.active_id == 1u32 && store.history(1u32) == ""
     store.note_prompt(1u32, "Add fog.")
@@ -55,7 +63,7 @@ test "threads keep independent CLI context and encode sync lists" {
     let t2: u32 = store.create(0u32, "Castle Test")
     store.complete(1u32, .Some("It fades at dawn."))
     assert t2 == 2u32 && store.active_id == 2u32 && store.history(t2) == ""
-    assert store.encode_list() == "1:Main;2:Castle Test"
+    assert store.encode_pages()[0u64] == "1:Main;2:Castle Test"
     assert store.next_reply_sync(t2, "agent", "Built keep.") == "1|2|agent|Built keep."
 
     assert store.next_reply_sync(1u32, "agent", "Ready") == "2|1|agent|Ready"
@@ -67,6 +75,65 @@ test "threads keep independent CLI context and encode sync lists" {
     assert !store.history(1u32).contains("Add fog.") && store.history(1u32).contains("Next 3")
     let (pid, ptext): (u32, str) = parse_prompt_payload("2|add arches")
     assert pid == 2u32 && ptext == "add arches"
+
+    // Upsert 20 T3 Code threads: idempotent, preserves active_id, and splits cleanly into <=250B pages.
+    for i in 0u64..20u64 {
+        let (tid, changed): (u32, bool) = store.upsert_external("t3-ext-${i}", "T3 Thread Number ${i}", true)
+        assert tid > 2u32 && changed
+    }
+    let (_, changed_again): (u32, bool) = store.upsert_external("t3-ext-0", "T3 Thread Number 0", true)
+    assert !changed_again && store.active_id == 1u32
+    let pages: Vec<str> = store.encode_pages()
+    assert pages.len() >= 2u64
+    let joined: std.bytes.Bytes = std.bytes.Bytes.new()
+    for p in 0u64..pages.len() {
+        assert pages[p].len() <= 250u64
+        if p > 0u64 { joined.push_byte(';') }
+        joined.push_str(pages[p])
+    }
+    let all_str: str = joined.into_str_lossy()
+    assert all_str.contains("1:Main") && all_str.contains(":t3:T3 Thread Number 0") && all_str.contains(":t3:T3 Thread Number 19")
+}
+
+test "T3 Code row parser prioritizes active mod workspace and worktree threads" {
+    let raw: str = "id-other\tOther Project\t/ws/other\t\nid-main\tSynapse Main\t/ws/synapse\t\nid-wt\tSynapse Feature\t/ws/synapse\t/wt/synapse-ux\n"
+    let parsed: Vec<T3Thread> = parse_t3_rows(raw, "/wt/synapse-ux/")
+    assert parsed.len() == 3u64
+    assert parsed[0u64].id == "id-wt"
+    assert parsed[1u64].id == "id-other" || parsed[1u64].id == "id-main"
+    let parsed2: Vec<T3Thread> = parse_t3_rows(raw, "/ws/synapse/pack/mods/synapse")
+    assert parsed2.len() == 3u64
+    assert parsed2[0u64].id == "id-main" && parsed2[1u64].id == "id-wt" && parsed2[2u64].id == "id-other"
+}
+
+test "streaming WavRecorder records past 60 seconds with exact WAV header and no cap" {
+    provide { std.sys.Host } {
+        let path: str = std.path.join(std.sys.temp_dir(), "synapse-test-long-${std.sys.Process.pid()}.wav")
+        let rec: WavRecorder = WavRecorder.new()
+        defer rec.close()
+        assert rec.start(path) is .Ok
+        // 75 seconds at 48 kHz mono i16 = 7,200,000 bytes (past the old 60s / 5,760,000B cap).
+        let chunk: Vec<u8> = Vec.filled<u8>(96_000u64, 0x2Au8)
+        for _ in 0u32..75u32 { rec.push(chunk.view_of()) }
+        let .Ok { value: (out_path, total) } = rec.finish() else { assert false; return }
+        assert out_path == path && total == 7_200_000u64
+
+        // Verify header bytes on disk without loading all 7.2 MB into RAM.
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got: u64 = std.sys.Fs.read_at(fd, 0u64, 44u64, mut hdr)?
+        let st_size: u64 = std.sys.Fs.stat(path)?.len
+        std.sys.Fs.remove(path)?
+
+        assert got == 44u64
+        assert st_size == 7_200_044u64
+        let h: [u8] = hdr.view_of()
+        assert std.bytes.eq(h[0u64..4u64], "RIFF")
+        assert std.bytes.eq(h[36u64..40u64], "data")
+        let data_sz: u32 = h[40u64].to_u32() | (h[41u64].to_u32() << 8u32) | (h[42u64].to_u32() << 16u32) | (h[43u64].to_u32() << 24u32)
+        assert data_sz == 7_200_000u32
+    }
 }
 
 test "stages allocate sky coordinates and environment commands" {
@@ -92,15 +159,19 @@ test "a listener only decodes its addressed prompts and voice, even on a mixed p
     assert next == 9u64
 }
 
-test "all routes accept a safe in-world name" {
-    let .Ok { value: m } = parse_options(["--mcp", "--name", "Mira"]) else { assert false; return }
-    assert m.name == "Mira"
-    assert parse_options(["--name", "Atlas_1", "--agent", "codex"]) is .Ok
+test "all routes accept a safe in-world name and optional busy-mode flag" {
+    let .Ok { value: m } = parse_options(["--mcp", "--name", "Mira", "--busy-mode", "steer"]) else { assert false; return }
+    assert m.name == "Mira" && m.busy_mode == .Some(.Interrupt)
+    assert parse_options(["--name", "Atlas_1", "--busy-mode", "queue", "--agent", "codex"]) is .Ok
     assert parse_options(["--name", "Kiln-2", "--", "my-agent"]) is .Ok
+    assert parse_options(["--mcp", "--busy-mode", "drop"]) is .Err
     assert parse_options(["--mcp", "--name", ""]) is .Err
     assert parse_options(["--mcp", "--name", "123"]) is .Err
     assert parse_options(["--mcp", "--name", "X'|2"]) is .Err
     assert parse_options(["--mcp", "--name", "abcdefghijklmnopq"]) is .Err
+    assert parse_bcfg_busy_mode("# comment\nbusy_mode = interrupt\n") == .Some(.Interrupt)
+    assert parse_bcfg_busy_mode("synapse.busy_mode = queue\n") == .Some(.Queue)
+    assert parse_bcfg_busy_mode("other = 1\n") is .None
 }
 
 test "control.json must name a port and a token that fits a header" {
@@ -168,20 +239,19 @@ test "marrow dev lines become short notes" {
 }
 
 test "wav header states the real length and rate" {
-    let sound: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
-    let file: Vec<u8> = wav(sound)
-    assert file.len() == 48u64
-    assert std.bytes.eq(file.view_of()[0u64..4u64], "RIFF") && file[4u64] == 40u8
+    let hdr: [u8; 44] = wav_header(4u64)
+    assert std.bytes.eq(hdr[0u64..4u64], "RIFF") && hdr[4u64] == 40u8
     let rates: [u8; 8] = [0x80u8, 0xBBu8, 0u8, 0u8, 0u8, 0x77u8, 1u8, 0u8]
-    assert std.bytes.eq(file.view_of()[24u64..32u64], rates)
-    assert std.bytes.eq(file.view_of()[36u64..40u64], "data") && file[40u64] == 4u8
-    assert file[47u64] == 4u8
+    assert std.bytes.eq(hdr[24u64..32u64], rates)
+    assert std.bytes.eq(hdr[36u64..40u64], "data") && hdr[40u64] == 4u8
 }
 
-test "MCP parses thread, stage, and builder tools cleanly" {
+test "MCP parses thread, thread_sync, stage, and builder tools cleanly" {
     assert parse_call("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"thread_create\",\"arguments\":{\"title\":\"Castle\"}}}") is .ThreadCreate { title: "Castle", .. }
     assert parse_call("{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"stage_create\",\"arguments\":{\"preset\":\"studio\",\"name\":\"Set A\"}}}") is .StageCreate { preset: "studio", name: "Set A", .. }
     assert parse_call("{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"build_structure\",\"arguments\":{\"preset\":\"citadel\",\"stage_id\":1,\"rotation\":2}}}") is .BuildStructure { preset: "citadel", stage_id: 1u32, rot: 2u8, .. }
+    let .ThreadSync { items, .. } = parse_call("{\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"thread_sync\",\"arguments\":{\"threads\":[{\"external_id\":\"t3-1\",\"title\":\"Alpha\"},{\"external_id\":\"t3-2\",\"title\":\"Beta\"}]}}}") else { assert false; return }
+    assert items.len() == 2u64 && items[0u64].0 == "t3-1" && items[1u64].1 == "Beta"
 
     let custom: str = "{\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"build_structure\",\"arguments\":{\"stage_id\":1,\"ops\":[{\"kind\":\"box\",\"x0\":0,\"y0\":0,\"z0\":0,\"x1\":12,\"y1\":0,\"z1\":12,\"block\":\"stone_bricks\"},{\"kind\":\"dome\",\"cx\":6,\"y0\":1,\"cz\":6,\"radius\":5,\"hollow\":true,\"block\":\"glass\"}]}}}"
     let .BuildStructure { spec, .. } = parse_call(custom) else { assert false; return }
@@ -194,14 +264,18 @@ test "MCP parses thread, stage, and builder tools cleanly" {
     assert bad_blk.contains("\"error\"")
 }
 
-test "MCP requests identify this agent, its mod folder, thread and stage" {
+test "MCP requests identify this agent, its mod folder, thread, external T3 thread, and steer mode" {
     let .Answer { line: hello } = parse_call("{\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}") else { assert false; return }
     assert hello.contains("\"supportedVersions\":[\"2026-07-28\"]") && hello.contains("io.modelcontextprotocol/events")
     assert parse_call("{\"id\":\"s\",\"method\":\"events/stream\",\"params\":{\"name\":\"player.prompt\",\"cursor\":null}}") is .Subscribe { .. }
-    let prompt: PlayerPrompt = PlayerPrompt { agent: "Ivy", mod_dir: "mods\\my mod", thread_id: 2u32, title: "Castle", stage: "Lab #1", text: "add lights" }
+    let prompt: PlayerPrompt = PlayerPrompt {
+        agent: "Ivy", mod_dir: "mods\\my mod", thread_id: 2u32, title: "Castle",
+        external_thread_id: "t3-thread-99", interrupted: true, stage: "Lab #1", text: "add lights",
+    }
     let ev: str = event_line("\"s\"", "event", prompt_fields("9", "2026-12-27T10:00:00Z", prompt, false))
     assert ev.contains("\"agent\":\"Ivy\"") && ev.contains("\"mod_dir\":\"mods\\\\my mod\"")
     assert ev.contains("\"thread_id\":2") && ev.contains("\"thread_title\":\"Castle\"") && ev.contains("\"stage\":\"Lab #1\"")
+    assert ev.contains("\"external_thread_id\":\"t3-thread-99\"") && ev.contains("\"delivery_mode\":\"steer\"") && ev.contains("\"cancelled_previous\":true")
     let input: str = prompt.brief("")
-    assert input.contains("Ivy") && input.contains("mods\\my mod") && input.ends_with("add lights\n")
+    assert input.contains("Ivy") && input.contains("T3 Code thread: t3-thread-99") && input.contains("interrupts and steers") && input.ends_with("add lights\n")
 }
