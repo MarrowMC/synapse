@@ -806,3 +806,45 @@ test "issue_11_mic_closed_and_player_leave_drop_recording_without_transcribing" 
         on_shutdown()
     }
 }
+
+test "Studio places thread and chat wells side by side on short high-scale viewports" {
+    // 1920x1080 at GUI scale 4 -> 480x270 logical.
+    let .Some(r4) = studio_bounds(480.0f32, 270.0f32, .Chat, false) else { assert false; return }
+    assert r4.x >= 10.0f32 && r4.x + r4.w <= 468.0f32 && r4.y + r4.h <= 262.0f32
+    let cw4: f32 = r4.w - 20.0f32
+    let ch4: f32 = (r4.h - 24.0f32) - 20.0f32 - 20.0f32
+    let (th4, chat4): (marrow.Rect, marrow.Rect) = chat_pane_rects(0.0f32, 0.0f32, cw4, ch4, 5u64)
+    assert th4.y == chat4.y && th4.h == chat4.h
+    assert th4.x + th4.w + 5.0f32 == chat4.x && chat4.x + chat4.w == cw4
+    assert chat4.h >= 110.0f32 && chat4.w >= 200.0f32
+
+    // 1920x1080 at GUI scale 2 -> 960x540 logical stays stacked at the compact 296px width.
+    let .Some(r2) = studio_bounds(960.0f32, 540.0f32, .Chat, false) else { assert false; return }
+    assert r2.w == 296.0f32
+    let cw2: f32 = r2.w - 20.0f32
+    let ch2: f32 = (r2.h - 24.0f32) - 20.0f32 - 20.0f32
+    let (th2, chat2): (marrow.Rect, marrow.Rect) = chat_pane_rects(0.0f32, 0.0f32, cw2, ch2, 5u64)
+    assert th2.x == chat2.x && th2.w == cw2 && chat2.w == cw2
+    assert chat2.y == th2.y + th2.h + 5.0f32
+
+    // Draw cleanly at 480x270 with 5 threads and multi-line replies, and keep thread clicks working.
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.viewport_w = 480i32
+        st.viewport_h = 270i32
+    })
+    let m: Synapse = Synapse.new()
+    m.contacts[1u64].presence.refresh("81|Mira|1", 0u64)
+    for i in 0u64..4u64 { let _: u32 = m.contacts[1u64].threads.create("Thread ${i}") }
+    for i in 0u64..6u64 {
+        m.contacts[1u64].threads.push_msg(5u32, .Agent, "Reply ${i} with enough words to wrap cleanly across multiple lines in Studio.")
+    }
+    provide { marrow.SimHost(s) } {
+        let _: UiAction = m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            let _ = st.clicks.insert("syn.th.1")
+        })
+        assert m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages) is .SwitchThread { id: 1u32 }
+    }
+}
