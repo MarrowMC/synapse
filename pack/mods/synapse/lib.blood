@@ -432,6 +432,7 @@ pub fn Synapse.tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mi
     }
     if m.talk == .Idle && !screen_open && m.orbs.aimed != 0u64 { m.select_agent(m.orbs.aimed) }
     let now_ns: u64 = marrow.Core.monotonic_ns()
+    let was_live: bool = m.talk.is_live()
     match m.talk.step_ex(down, pressed, screen_open, typing, now_ns, marrow.Mic.mic_state()) {
         .Rest => {},
         .Open => {
@@ -490,12 +491,16 @@ pub fn Synapse.tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mi
                 m.ui.elapsed_s = 0u32
             }
             let _: bool = emit_to(m.voice_pid, TAG_VOICE_END, "${m.voice_thread}", false)
+            m.voice_pid = 0u32
         },
         .Drop => {
             marrow.Mic.mic_close()
             m.voice_ticks = 0u32
+            if was_live && m.voice_pid != 0u32 {
+                let _: bool = emit_to(m.voice_pid, TAG_VOICE_END, "", true)
+            }
+            m.voice_pid = 0u32
             if m.ui.status == .Listening || m.ui.status == .HandsFree {
-                if m.voice_pid != 0u32 { let _: bool = emit_to(m.voice_pid, TAG_VOICE_END, "", true) }
                 m.ui.status = .Idle
                 m.ui.elapsed_s = 0u32
                 let pid: u32 = m.contacts[m.selected].presence.pid()
@@ -504,6 +509,7 @@ pub fn Synapse.tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mi
         },
         .Fail => {
             marrow.Mic.mic_close()
+            m.voice_pid = 0u32
             m.voice_ticks = 0u32
             chat(NO_MIC)
         },
@@ -734,6 +740,9 @@ pub fn on_entity_interact() needs { marrow.Core, marrow.Net, marrow.WorldRead } 
 pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     let id: u32 = marrow.Core.event_context().player_id
     if marrow.WorldRead.player_uuid(marrow.LOCAL_PLAYER_ID) is .Some(owner) && marrow.WorldRead.player_uuid(id) != .Some(owner) { return }
+    if marrow.Core.state_handle_get_domain(DOMAIN_CLIENT) != 0u64 {
+        with_client_state(|mut m: Synapse| { m.abort_recording() })
+    }
     if marrow.Core.state_handle_get_domain(DOMAIN_SERVER) == 0u64 { return }
     with_server_state(|mut st: ServerState| {
         st.swept_at = .None
