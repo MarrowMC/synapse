@@ -701,3 +701,41 @@ test "agents are mannequins until the player saves the orb look, and the swap go
         on_shutdown()
     }
 }
+
+test "issue_10_build_undo_restores_preexisting_blocks" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let (ox, oy, oz): (i32, i32, i32) = stage_origin(1u32)
+    marrow.sim_set_chunks_loaded(s, 0i32, (ox >> 4i32) - 1i32, (oz >> 4i32) - 1i32, ((ox + STAGE_SIZE) >> 4i32) + 1i32, ((oz + STAGE_SIZE) >> 4i32) + 1i32, true)
+    let gold: u32 = 41u32
+    let st: Stage = Stage { id: 1u32, name: "Grass", preset: .Grass, dim: 0i32, ox, oy, oz }
+    provide { marrow.SimHost(s) } {
+        let eng: BuildEngine = BuildEngine.new()
+        for (preset, gx_off, gz_off) in [("pavilion", 12i32, 12i32), ("watchtower", 17i32, 17i32)] {
+            let gx: i32 = ox + gx_off
+            let gz: i32 = oz + gz_off
+            marrow.WorldWrite.set_block(0i32, gx, oy, gz, gold)
+            let .Some((info, ops)) = preset_ops(preset) else { assert false; return }
+            let (bx, by, bz): (i32, i32, i32) = st.build_anchor(info.width, info.depth)
+            let _: u64 = eng.enqueue(info.title, 0i32, bx, by, bz, info.width, info.depth, 0u8, ops, true)
+            let ticks: u32 = 0u32
+            while eng.is_busy() && ticks < 200u32 {
+                let _: bool = eng.step_tick()
+                ticks += 1u32
+            }
+            assert !eng.is_busy()
+            assert marrow.WorldRead.get_block(0i32, gx, oy, gz) != gold
+            assert eng.undo()
+            let ut: u32 = 0u32
+            while eng.is_busy() && ut < 200u32 {
+                let _: bool = eng.step_tick()
+                ut += 1u32
+            }
+            assert !eng.is_busy()
+            assert marrow.WorldRead.get_block(0i32, gx, oy, gz) == gold
+            // Built block on a previously empty cell is cleared back to air.
+            assert marrow.WorldRead.get_block(0i32, bx + 1i32, by, bz) == 0u32
+            marrow.WorldWrite.set_block(0i32, gx, oy, gz, 0u32)
+        }
+    }
+}
