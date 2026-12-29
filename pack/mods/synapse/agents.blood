@@ -142,8 +142,39 @@ pub fn Synapse.next_agent(m: Synapse) -> Option<u64> {
     .None
 }
 
+@budget(max_heap_allocs: 0)
+priv fn expired_lease_key(slot: u64) -> str {
+    match slot {
+        1u64 => "expired_agent_1",
+        2u64 => "expired_agent_2",
+        3u64 => "expired_agent_3",
+        4u64 => "expired_agent_4",
+        5u64 => "expired_agent_5",
+        6u64 => "expired_agent_6",
+        7u64 => "expired_agent_7",
+        _ => "expired_agent_8",
+    }
+}
+
+/// Restores the last expired lease string for `slot` so a mod reload cannot revive a crashed agent.
+pub fn load_expired_presence(slot: u64) -> Presence needs { marrow.Save } {
+    .Away { last: marrow.Save.cfg_get(expired_lease_key(slot), "") }
+}
+
+/// Persists a timed-out lease string (or clears it on clean exit or a fresh join).
+pub fn record_presence_transition(slot: u64, old_pid: u32, p: Presence) needs { marrow.Save } {
+    let key: str = expired_lease_key(slot)
+    if old_pid != 0u32 && p is .Away { last } && last != "" {
+        marrow.Save.cfg_set(key, last)
+        let _: bool = marrow.Save.cfg_flush()
+    } else if marrow.Save.cfg_get(key, "") != "" {
+        marrow.Save.cfg_set(key, "")
+        let _: bool = marrow.Save.cfg_flush()
+    }
+}
+
 /// Read scoped updates even for a background agent. Only the selected one owns the HUD.
-pub fn Synapse.sync_agents(mut m: Synapse, dirty: bool) needs { marrow.Core, marrow.Ui } {
+pub fn Synapse.sync_agents(mut m: Synapse, dirty: bool) needs { marrow.Core, marrow.Save, marrow.Ui } {
     let now: u64 = marrow.Core.monotonic_ns()
     let first: u64 = 0u64
     let any_before: bool = false
@@ -157,6 +188,7 @@ pub fn Synapse.sync_agents(mut m: Synapse, dirty: bool) needs { marrow.Core, mar
         }
         let pid: u32 = m.contacts[i].presence.pid()
         if pid != old {
+            record_presence_transition(i, old, m.contacts[i].presence)
             if i == m.selected {
                 m.select_agent(0u64)
                 chat("§7[synapses] Your agent disconnected. Use /synapses agents to choose another.")

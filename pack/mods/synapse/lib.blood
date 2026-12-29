@@ -164,6 +164,11 @@ priv fn Synapse.load_prefs(mut m: Synapse) needs { marrow.Save } {
     let raw: str = marrow.Save.cfg_get("busy_mode", "queue")
     if BusyMode.parse(raw) is .Some(mode) { m.ui.busy_mode = mode }
     if AgentLook.parse(marrow.Save.cfg_get("look", "npc")) is .Some(look) { m.ui.look = look }
+    for i in 1u64..m.contacts.len() {
+        if m.contacts[i].presence is .Away { last } && last == "" {
+            m.contacts[i].presence = load_expired_presence(i)
+        }
+    }
 }
 
 priv fn Synapse.set_busy_mode(mut m: Synapse, mode: BusyMode) needs { marrow.Core, marrow.Save, marrow.Ui } {

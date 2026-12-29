@@ -953,3 +953,68 @@ test "issue_12_stage_active_tracks_bounds_and_clears_on_world_leave" {
         on_shutdown()
     }
 }
+
+test "issue_13_expired_agent_does_not_revive_after_mod_reload" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_agent_active(s, true)
+    let pos: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 80.0f64, z: 0.0f64 }
+    let _: ai.EntityId = marrow.sim_add_player(s, marrow.LOCAL_PLAYER_ID, 0i32, pos)
+    provide { marrow.SimHost(s) } {
+        // 1. Ghost joins on slot 1 and spawns an NPC; Live joins on slot 2.
+        configure(s, "synapse.agent.1", "81|Ghost|123")
+        configure(s, "synapse.agent.2", "94|Live|100")
+        on_client_tick()
+        on_server_tick()
+        let before_spawns: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| {
+            st.world_ops.spawned_nbt.len()
+        })
+        assert before_spawns == 2u64
+
+        // 2. Ghost crashes (stale lease stays in config); Live refreshes before timeout.
+        marrow.sim_set_monotonic_ns(s, 10_000_000_000u64)
+        configure(s, "synapse.agent.2", "94|Live|200")
+        on_client_tick()
+        on_server_tick()
+        marrow.sim_set_monotonic_ns(s, 13_000_000_000u64)
+        for _ in 0u64..22u64 { on_server_tick(); on_client_tick() }
+        with_client_state(|mut m: Synapse| {
+            assert m.contacts[1u64].presence.pid() == 0u32
+            assert m.contacts[2u64].presence.pid() == 94u32
+        })
+        with_server_state(|mut st: ServerState| {
+            assert st.npcs[0u64].presence.pid() == 0u32
+            assert st.npcs[1u64].presence.pid() == 94u32
+        })
+
+        // 3. Simulate mod_reload: on_shutdown drops both state domains while config keeps Ghost's stale lease.
+        on_shutdown()
+        let spawns_at_reload: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| {
+            st.world_ops.spawned_nbt.len()
+        })
+        marrow.sim_set_monotonic_ns(s, 14_000_000_000u64)
+        on_client_tick()
+        on_server_tick()
+        with_client_state(|mut m: Synapse| {
+            assert m.contacts[1u64].presence.pid() == 0u32
+            assert m.contacts[2u64].presence.pid() == 94u32
+        })
+        with_server_state(|mut st: ServerState| {
+            assert st.npcs[0u64].presence.pid() == 0u32
+            assert st.npcs[1u64].presence.pid() == 94u32
+        })
+        // Only Live respawned (1 new entity), never Ghost.
+        let spawns_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| {
+            st.world_ops.spawned_nbt.len()
+        })
+        assert spawns_after == spawns_at_reload + 1u64
+
+        // 4. A fresh pulse on slot 1 joins immediately and clears the expired marker.
+        configure(s, "synapse.agent.1", "81|Ghost|999")
+        on_client_tick()
+        on_server_tick()
+        with_client_state(|mut m: Synapse| { assert m.contacts[1u64].presence.pid() == 81u32 })
+        with_server_state(|mut st: ServerState| { assert st.npcs[0u64].presence.pid() == 81u32 })
+        on_shutdown()
+    }
+}

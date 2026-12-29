@@ -162,6 +162,10 @@ priv fn ServerState.remove_orphans(mut st: ServerState, dim: i32, pos: marrow.Ve
 /// Reconcile changed leases on config reload. Movement and expiry run twice per second.
 pub fn ServerState.tick_npcs(mut st: ServerState) needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
     if !st.agents_dirty && st.tick_count % 10u64 != 0u64 { return }
+    if !st.leases_loaded {
+        st.leases_loaded = true
+        for i in 0u64..st.npcs.len() { st.npcs[i].presence = load_expired_presence(i + 1u64) }
+    }
     let now: u64 = marrow.Core.monotonic_ns()
     let occupied: bool = false
     for i in 0u64..st.npcs.len() {
@@ -170,7 +174,10 @@ pub fn ServerState.tick_npcs(mut st: ServerState) needs { marrow.Core, marrow.Sa
             st.npcs[i].presence.refresh(marrow.Core.cfg_get_str("synapse.agent.${i + 1u64}", ""), now)
         } else { st.npcs[i].presence.expire(now) }
         let pid: u32 = st.npcs[i].presence.pid()
-        if pid != old { st.npcs[i].remove() }
+        if pid != old {
+            record_presence_transition(i + 1u64, old, st.npcs[i].presence)
+            st.npcs[i].remove()
+        }
         if pid != 0u32 { occupied = true }
     }
     st.agents_dirty = false
