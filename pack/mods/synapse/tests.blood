@@ -860,11 +860,13 @@ test "empty imported T3 threads explain that history starts in this session" {
         m.sync_agents(true)
         assert m.contacts[1u64].threads.items[1u64].messages.is_empty()
 
-        m.switch_thread(2u32)
+        on_client_tick()
+        type_command(s, "synapses #2")
         let t3_chat: str = last_message(s)
         assert t3_chat.contains("imported from T3 Code") && t3_chat.contains("starts in this session")
         assert !t3_chat.contains("no messages yet")
 
+        assert m.contacts[1u64].threads.switch_to(2u32)
         std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
             st.record_draws = true
             st.glyphs.clear()
@@ -884,7 +886,7 @@ test "empty imported T3 threads explain that history starts in this session" {
         assert m.contacts[1u64].threads.items[1u64].messages.is_empty()
 
         // Non-T3 empty thread keeps the plain empty-state message.
-        m.switch_thread(3u32)
+        type_command(s, "synapses #3")
         assert last_message(s).contains("no messages yet")
         on_shutdown()
     }
