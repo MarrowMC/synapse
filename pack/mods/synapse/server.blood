@@ -124,22 +124,24 @@ pub fn ServerState.exec_op(mut st: ServerState, sender_id: u32, raw: str) needs 
     }
     if kind == "build_preset" && parts.len() >= 4u64 {
         let .Some((info, ops)) = preset_ops(parts[1u64]) else { return }
-        let stage_id: u32 = parse_u32_ascii(parts[2u64]) ?? st.stages.active_id
+        let pos: marrow.Vec3d = marrow.WorldRead.player_pos(sender_id)
+        let pdim: i32 = marrow.WorldRead.player_dim(sender_id)
+        let stage_id: u32 = parse_u32_ascii(parts[2u64]) ?? st.stages.id_at(pdim, pos)
         let rot: u8 = (parse_u32_ascii(parts[3u64]) ?? 0u32).to_u8() & 3u8
         let (dim, ax, ay, az): (i32, i32, i32, i32) = if st.stages.index_of(stage_id) is .Some(idx) {
             let s: Stage = st.stages.items[idx]
             let (bx, by, bz): (i32, i32, i32) = s.build_anchor(info.width, info.depth)
             (s.dim, bx, by, bz)
         } else {
-            let pos: marrow.Vec3d = marrow.WorldRead.player_pos(sender_id)
-            let pdim: i32 = marrow.WorldRead.player_dim(sender_id)
             (pdim, pos.x.to_i32() - info.width / 2i32, pos.y.to_i32(), pos.z.to_i32() - info.depth - 4i32)
         }
         let _: u64 = st.builder.enqueue(info.title, dim, ax, ay, az, info.width, info.depth, rot, ops, true)
         return
     }
     if kind == "build_spec" && parts.len() >= 3u64 {
-        let stage_id: u32 = parse_u32_ascii(parts[1u64]) ?? st.stages.active_id
+        let pos: marrow.Vec3d = marrow.WorldRead.player_pos(sender_id)
+        let pdim: i32 = marrow.WorldRead.player_dim(sender_id)
+        let stage_id: u32 = parse_u32_ascii(parts[1u64]) ?? st.stages.id_at(pdim, pos)
         let spec_str: str = parts[2u64].clone()
         let ops: Vec<BuildOp> = parse_spec_ops(spec_str)
         if ops.is_empty() { return }
@@ -147,8 +149,6 @@ pub fn ServerState.exec_op(mut st: ServerState, sender_id: u32, raw: str) needs 
             let s: Stage = st.stages.items[idx]
             (s.dim, s.ox + 4i32, s.oy, s.oz + 4i32)
         } else {
-            let pos: marrow.Vec3d = marrow.WorldRead.player_pos(sender_id)
-            let pdim: i32 = marrow.WorldRead.player_dim(sender_id)
             (pdim, pos.x.to_i32() - 8i32, pos.y.to_i32(), pos.z.to_i32() - 20i32)
         }
         let _: u64 = st.builder.enqueue("Custom Build", dim, ax, ay, az, 40i32, 40i32, 0u8, ops, true)

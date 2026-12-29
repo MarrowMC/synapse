@@ -37,6 +37,18 @@ pub fn StageStore.new() -> StageStore {
     StageStore { items: Vec.new<StageRec>(), active_id: 0u32, next_id: 1u32 }
 }
 
+/// Clears all tracked stages when the player leaves a world.
+pub fn StageStore.clear(mut store: StageStore) {
+    store.items.clear()
+    store.active_id = 0u32
+    store.next_id = 1u32
+}
+
+/// Updates the active stage ID (`0` when outside all stages; ignores unknown IDs).
+pub fn StageStore.set_active(mut store: StageStore, id: u32) {
+    if id == 0u32 || store.index_of(id) is .Some(_) { store.active_id = id }
+}
+
 /// Normalizes a stage preset key.
 pub fn normalize_stage_preset(raw: str) -> str {
     let s: str = raw.trim()

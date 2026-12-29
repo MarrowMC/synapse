@@ -202,7 +202,6 @@ pub fn StageDeck.sync_list(mut deck: StageDeck, encoded: str) {
                 if deck.items.len() < MAX_STAGES {
                     let (ox, oy, oz): (i32, i32, i32) = stage_origin(id)
                     deck.items.push(Stage { id, name: if name == "" { "${preset.label()} #${id}" } else { name }, preset, dim: 0i32, ox, oy, oz })
-                    if deck.active_id == 0u32 { deck.active_id = id }
                 }
             },
         }
@@ -280,4 +279,68 @@ pub fn stage_construct_ops(st: Stage) -> Vec<BuildOp> {
         },
     }
     ops
+}
+
+/// True when `(dim, pos)` lies inside `st`'s constructed envelope.
+@budget(max_heap_allocs: 0)
+pub fn Stage.contains(st: Stage, dim: i32, pos: marrow.Vec3d) -> bool {
+    if dim != st.dim { return false }
+    let x0: f64 = st.ox.to_f64()
+    let y0: f64 = (st.oy - 2i32).to_f64()
+    let z0: f64 = st.oz.to_f64()
+    pos.x >= x0 && pos.x < x0 + STAGE_SIZE.to_f64()
+        && pos.y >= y0 && pos.y <= (st.oy + STAGE_HEIGHT + 2i32).to_f64()
+        && pos.z >= z0 && pos.z < z0 + STAGE_SIZE.to_f64()
+}
+
+/// Returns the ID of the stage containing `(dim, pos)`, or `0` when outside all stages.
+@budget(max_heap_allocs: 0)
+pub fn StageDeck.id_at(deck: StageDeck, dim: i32, pos: marrow.Vec3d) -> u32 {
+    for i in 0u64..deck.items.len() {
+        if deck.items[i].contains(dim, pos) { return deck.items[i].id }
+    }
+    0u32
+}
+
+/// Removes all tracked stages and resets the active selection and ID counter.
+pub fn StageDeck.clear(mut deck: StageDeck) {
+    deck.items.clear()
+    deck.active_id = 0u32
+    deck.next_id = 1u32
+}
+
+priv fn broadcast_stage_op(m: Synapse, op: str) needs { marrow.Core } {
+    let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(op.len() + 1u64)
+    data.push_byte(TAG_STAGE_OP.to_u8())
+    data.push_str(op)
+    for i in 1u64..m.contacts.len() {
+        let pid: u32 = m.contacts[i].presence.pid()
+        if pid != 0u32 { let _: bool = marrow.Core.dev_emit(pid, data.view_of()) }
+    }
+}
+
+/// Updates `m.stages.active_id` from the local player's position and notifies live companions on change.
+pub fn Synapse.sync_stage_location(mut m: Synapse) needs { marrow.Core, marrow.WorldRead } {
+    if m.stages.items.is_empty() { return }
+    let .Some((pos, _, _)) = marrow.WorldRead.player_pose(marrow.LOCAL_PLAYER_ID) else { return }
+    let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+    let next: u32 = m.stages.id_at(dim, pos)
+    if next != m.stages.active_id {
+        m.stages.active_id = next
+        broadcast_stage_op(m, "stage_active|${next}")
+    }
+}
+
+/// Clears client-mirrored stages and build progress when leaving a world, ignoring any
+/// unchanged `synapse.stages` config value until a companion updates it.
+pub fn Synapse.clear_world_stages(mut m: Synapse) needs { marrow.Core } {
+    let had_stages: bool = !m.stages.items.is_empty()
+    m.stages.clear()
+    m.last_stages_cfg = marrow.Core.cfg_get_str("synapse.stages", "")
+    m.ui.build_name = ""
+    m.ui.build_placed = 0u64
+    m.ui.build_total = 0u64
+    if had_stages || m.last_stages_cfg != "" {
+        broadcast_stage_op(m, "stage_clear_all")
+    }
 }

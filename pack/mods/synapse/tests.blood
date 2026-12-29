@@ -1,6 +1,6 @@
 namespace synapse
 
-priv fn type_command(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, text: str) needs { marrow.Core, marrow.Mic, marrow.Save, marrow.Ui, marrow.Net } {
+priv fn type_command(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, text: str) needs { marrow.Core, marrow.Mic, marrow.Save, marrow.Ui, marrow.Net, marrow.WorldRead } {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
         st.current_command_text = text.clone()
         st.event_cancelled = false
@@ -888,6 +888,68 @@ test "empty imported T3 threads explain that history starts in this session" {
         // Non-T3 empty thread keeps the plain empty-state message.
         type_command(s, "synapses #3")
         assert last_message(s).contains("no messages yet")
+        on_shutdown()
+    }
+}
+
+test "issue_12_stage_active_tracks_bounds_and_clears_on_world_leave" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_agent_active(s, true)
+    let _: ai.EntityId = marrow.sim_add_player(s, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.0f64, y: 100.0f64, z: 0.0f64 })
+    provide { marrow.SimHost(s) } {
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| { st.loopback = true })
+        configure(s, "synapse.agent.1", "81|Mira|123")
+        on_client_tick()
+
+        // Create a stage in world A and let the server teleport the player inside it.
+        type_command(s, "synapses stage new void SkyCarry")
+        on_server_tick()
+        on_client_tick()
+        with_client_state(|mut m: Synapse| {
+            assert m.stages.items.len() == 1u64
+            assert m.stages.active_id == 1u32
+        })
+        let _ = marrow.sim_take_dev_events(s)
+
+        // Teleport back to Overworld (0, 100, 0): active stage must clear to 0 (Overworld),
+        // and building a preset must target the player instead of the remote stage.
+        assert marrow.WorldWrite.player_teleport(marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.0f64, y: 100.0f64, z: 0.0f64 }, 0.0f32, 0.0f32)
+        on_client_tick()
+        with_client_state(|mut m: Synapse| {
+            assert m.stages.items.len() == 1u64
+            assert m.stages.active_id == 0u32
+            assert m.stages.active() is .None
+        })
+        type_command(s, "synapses build pavilion")
+        on_server_tick()
+        with_server_state(|mut st: ServerState| {
+            let .Some(u) = st.builder.last_undo else { assert false; return }
+            assert u.x0 < 100i32 && u.y0 == 100i32
+        })
+
+        // Leave world A with a stale `synapse.stages` config still present: both client and
+        // server stage lists must clear, companion is notified, and stale config must not revive it.
+        configure(s, "synapse.stages", "1:SkyCarry:void")
+        let _ = marrow.sim_take_dev_events(s)
+        marrow.sim_set_event_context(s, marrow.EventContext { player_id: marrow.LOCAL_PLAYER_ID, ..marrow.event_context_empty() })
+        on_player_leave()
+        let evs: Vec<marrow.SimDevEvent> = marrow.sim_take_dev_events(s)
+        let saw_clear: bool = for i in 0u64..evs.len() {
+            if std.bytes.eq(evs[i].payload.view_of(), "\x08stage_clear_all") { break true }
+        } else { false }
+        assert saw_clear
+
+        // Enter world B and trigger config reload with the unchanged stale key.
+        on_config_reload()
+        on_client_tick()
+        with_client_state(|mut m: Synapse| {
+            assert m.stages.items.len() == 0u64 && m.stages.active_id == 0u32
+        })
+        with_server_state(|mut st: ServerState| {
+            assert st.stages.items.len() == 0u64 && st.stages.active_id == 0u32
+            assert !st.builder.is_busy() && st.builder.last_undo is .None
+        })
         on_shutdown()
     }
 }
