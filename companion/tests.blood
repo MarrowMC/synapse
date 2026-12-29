@@ -279,3 +279,18 @@ test "MCP requests identify this agent, its mod folder, thread, external T3 thre
     let input: str = prompt.brief("")
     assert input.contains("Ivy") && input.contains("T3 Code thread: t3-thread-99") && input.contains("interrupts and steers") && input.ends_with("add lights\n")
 }
+
+test "issue_12_stage_store_set_active_and_clear" {
+    let store: StageStore = StageStore.new()
+    let _: StageRec = store.upsert(1u32, "void", "SkyCarry")
+    assert store.active_name() == "SkyCarry"
+    store.set_active(0u32)
+    assert store.active_name() == "overworld"
+    store.set_active(99u32)
+    assert store.active_id == 0u32
+    store.set_active(1u32)
+    assert store.active_name() == "SkyCarry"
+    store.clear()
+    assert store.items.len() == 0u64 && store.active_id == 0u32 && store.next_id == 1u32
+    assert store.encode_list() == "" && store.active_name() == "overworld"
+}

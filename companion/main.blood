@@ -237,6 +237,11 @@ priv fn Daemon.receive_stage_op(mut d: Daemon, payload: str) needs { std.sys.Net
     } else if kind == "stage_tp" && parts.len() >= 2u64 {
         let id: u32 = parse_u32_simple(parts[1u64]) ?? 0u32
         if id > 0u32 { d.stages.active_id = id }
+    } else if kind == "stage_active" && parts.len() >= 2u64 {
+        d.stages.set_active(parse_u32_simple(parts[1u64]) ?? 0u32)
+    } else if kind == "stage_clear_all" {
+        d.stages.clear()
+        d.sync_ui_stages()
     } else if kind == "stage_env" && parts.len() >= 2u64 {
         let cmds: Vec<str> = stage_env_commands(parts[1u64])
         for i in 0u64..cmds.len() { let _: bool = d.exec_game(cmds[i]) }

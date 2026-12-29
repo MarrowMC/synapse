@@ -32,6 +32,7 @@ pub struct Synapse {
     pub orbs: OrbScene
     /// Client-mirrored workspace stages.
     pub stages: StageDeck
+    priv last_stages_cfg: str
     /// Echo Studio UI and HUD dock.
     pub ui: StudioUi
     /// Deferred flag to pull fresh `POST /config` updates from `synapsed`.
@@ -54,6 +55,7 @@ pub fn Synapse.new() -> Synapse {
         voice_ticks: 0u32,
         prefs_loaded: false,
         stages: StageDeck.new(),
+        last_stages_cfg: "",
         ui: StudioUi.new(),
         cfg_dirty: true,
         orbs: OrbScene.new(),
@@ -189,7 +191,10 @@ priv fn Synapse.pull_config(mut m: Synapse) needs { marrow.Core, marrow.Save, ma
     if BusyMode.parse(raw_mode) is .Some(mode) { m.ui.busy_mode = mode }
     m.sync_agents(true)
     let stg: str = marrow.Core.cfg_get_str("synapse.stages", "")
-    if stg != "" { m.stages.sync_list(stg) }
+    if stg != m.last_stages_cfg {
+        m.last_stages_cfg = stg.clone()
+        if stg != "" { m.stages.sync_list(stg) }
+    }
     let bld: str = marrow.Core.cfg_get_str("synapse.build", "")
     if bld != "" { m.ui.sync_build(bld) }
 }
@@ -410,6 +415,7 @@ pub fn Synapse.tick(mut m: Synapse) needs { marrow.Core, marrow.Input, marrow.Mi
     m.until_check -= 1u8
     m.pull_config()
     m.drain_s2c()
+    m.sync_stage_location()
     m.tick_orbs()
 
     if open_hit && !m.ui.open && !marrow.Ui.gui_screen_open() {
@@ -527,11 +533,12 @@ priv fn Synapse.open_chat(mut m: Synapse) needs { marrow.Ui } {
 }
 
 /// Intercepts `/synapses` (and kept aliases `/synapse`, `/syn`) on the client.
-pub fn on_client_command() needs { marrow.Core, marrow.Mic, marrow.Save, marrow.Ui, marrow.Net } {
+pub fn on_client_command() needs { marrow.Core, marrow.Mic, marrow.Save, marrow.Ui, marrow.Net, marrow.WorldRead } {
     let .Some(cmd) = parse_command(marrow.Core.command_text()) else { return }
     marrow.Core.cancel_event()
     with_client_state(|mut m: Synapse| {
         m.pull_config()
+        m.sync_stage_location()
         match cmd {
             .OpenStudio => {
                 m.ui.open = true
@@ -667,6 +674,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Mic, marrow.Save, marrow.Ui, marr
                 sync_studio_screen(mut m.ui)
                 return
             }
+            m.sync_stage_location()
             match m.ui.draw_studio(m.contacts[m.selected], m.selected, m.next_agent(), m.stages) {
                 .None => {},
                 .Close => {
@@ -745,11 +753,16 @@ pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     let id: u32 = marrow.Core.event_context().player_id
     if marrow.WorldRead.player_uuid(marrow.LOCAL_PLAYER_ID) is .Some(owner) && marrow.WorldRead.player_uuid(id) != .Some(owner) { return }
     if marrow.Core.state_handle_get_domain(DOMAIN_CLIENT) != 0u64 {
-        with_client_state(|mut m: Synapse| { m.abort_recording() })
+        with_client_state(|mut m: Synapse| {
+            m.abort_recording()
+            m.clear_world_stages()
+        })
     }
     if marrow.Core.state_handle_get_domain(DOMAIN_SERVER) == 0u64 { return }
     with_server_state(|mut st: ServerState| {
         st.swept_at = .None
+        st.stages.clear()
+        st.builder = BuildEngine.new()
         for i in 0u64..st.npcs.len() { st.npcs[i].remove() }
     })
 }
