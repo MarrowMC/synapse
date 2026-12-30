@@ -1070,3 +1070,195 @@ test "stage leave returns to original pre-stage pose and stage env reports missi
         on_shutdown()
     }
 }
+
+priv fn rects_overlap(a: marrow.Rect, b: marrow.Rect) -> bool {
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+priv fn rect_inside(inner: marrow.Rect, outer: marrow.Rect) -> bool {
+    inner.x >= outer.x && inner.y >= outer.y
+        && inner.x + inner.w <= outer.x + outer.w
+        && inner.y + inner.h <= outer.y + outer.h
+}
+
+priv fn find_node_bounds(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str) -> Option<marrow.Rect> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.Rect>>(s, |mut st: marrow.SimState| -> Option<marrow.Rect> {
+        for i in 0u64..st.tree.len() {
+            if st.tree[i].id == id { return .Some(st.tree[i].bounds) }
+        }
+        .None
+    })
+}
+
+priv fn find_item_bounds(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str) -> Option<marrow.Rect> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.Rect>>(s, |mut st: marrow.SimState| -> Option<marrow.Rect> {
+        for i in 0u64..st.item_draws.len() {
+            if st.item_draws[i].id == id { return .Some(st.item_draws[i].bounds) }
+        }
+        .None
+    })
+}
+
+priv fn reset_ui_frame(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, vw: i32, vh: i32) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.viewport_w = vw
+        st.viewport_h = vh
+        st.record_draws = true
+        st.tree.clear()
+        st.item_draws.clear()
+        st.glyphs.clear()
+        st.surfaces.clear()
+    })
+    marrow.sim_advance_frame(s)
+}
+
+test "Build tab fits without overlap on 480x270, 427x240, and 320x240 and stays unchanged at 960x540" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let m: Synapse = Synapse.new()
+    m.contacts[1u64].presence.refresh("81|Mira|1", 0u64)
+    m.ui.tab = .Builder
+    let presets: Vec<PresetInfo> = builder_presets()
+
+    provide { marrow.SimHost(s) } {
+        // Short viewports: 1080p scale 4 (480x270), 854x480 scale 2 (427x240), and 640x480 scale 2 (320x240).
+        for (vw, vh) in [(480i32, 270i32), (427i32, 240i32), (320i32, 240i32)] {
+            reset_ui_frame(s, vw, vh)
+            let .Some(r) = studio_bounds(vw.to_f32(), vh.to_f32(), .Builder, false) else { assert false; return }
+            let panel: marrow.Rect = marrow.rect(r.x, r.y + 24.0f32, r.w, r.h - 24.0f32)
+            let _: UiAction = m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages)
+
+            let .Some(rot_r) = find_node_bounds(s, "syn.b.rot") else { assert false; return }
+            let .Some(undo_r) = find_node_bounds(s, "syn.b.undo") else { assert false; return }
+            let .Some(go_r) = find_node_bounds(s, "syn.b.go") else { assert false; return }
+            let .Some(mat0) = find_item_bounds(s, "syn.mat.i.0") else { assert false; return }
+            assert rect_inside(rot_r, panel) && rect_inside(undo_r, panel) && rect_inside(go_r, panel)
+            // Material icon is inset 2px inside its 19x19 slot well.
+            let mat0_slot: marrow.Rect = marrow.rect(mat0.x - 2.0f32, mat0.y - 2.0f32, 19.0f32, 19.0f32)
+            assert rect_inside(mat0_slot, panel)
+            assert !rects_overlap(mat0_slot, rot_r) && mat0_slot.y + mat0_slot.h <= rot_r.y
+
+            let row_rects: Vec<marrow.Rect> = Vec.new<marrow.Rect>()
+            for i in 0u64..presets.len() {
+                let .Some(pr) = find_node_bounds(s, "syn.bp.${presets[i].key}") else { assert false; return }
+                assert rect_inside(pr, panel)
+                assert !rects_overlap(pr, rot_r) && !rects_overlap(pr, go_r) && !rects_overlap(pr, mat0_slot)
+                for j in 0u64..row_rects.len() { assert !rects_overlap(pr, row_rects[j]) }
+                row_rects.push(pr)
+            }
+            // Click a preset and Rotate in the compact layout.
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+                let _ = st.clicks.insert("syn.bp.pavilion")
+                let _ = st.clicks.insert("syn.b.rot")
+            })
+            let _: UiAction = m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages)
+            assert m.ui.build_sel == 1u64 && m.ui.build_rot > 0u8
+            m.ui.build_sel = 0u64
+            m.ui.build_rot = 0u8
+        }
+
+        // Every width from 320 to 427 at height 240 stays in compact 2x4 mode with no strip/button overlap.
+        for sw_i in 320i32..428i32 {
+            let .Some(rs) = studio_bounds(sw_i.to_f32(), 240.0f32, .Builder, false) else { assert false; return }
+            let (bl, _, bs, ba): (marrow.Rect, f32, f32, f32) = builder_pane_rects(0.0f32, 0.0f32, rs.w - 20.0f32, rs.h - 44.0f32)
+            assert bl.h == 84.0f32 && bs + 19.0f32 <= ba
+        }
+
+        // Tall viewport: 1920x1080 at scale 2 (960x540) stays stacked at 296x282.
+        reset_ui_frame(s, 960i32, 540i32)
+        let .Some(r2) = studio_bounds(960.0f32, 540.0f32, .Builder, false) else { assert false; return }
+        assert r2.w == 296.0f32 && r2.h == 282.0f32
+        let (bl2, bm2, bs2, ba2): (marrow.Rect, f32, f32, f32) = builder_pane_rects(0.0f32, 0.0f32, 276.0f32, 238.0f32)
+        assert bl2.h == 164.0f32 && bm2 == 172.0f32 && bs2 == 185.0f32 && ba2 == 218.0f32
+        let .Some(r300) = studio_bounds(533.0f32, 300.0f32, .Builder, false) else { assert false; return }
+        assert r300.w == 296.0f32
+        let (bl3, _, bs3, ba3): (marrow.Rect, f32, f32, f32) = builder_pane_rects(0.0f32, 0.0f32, r300.w - 20.0f32, r300.h - 44.0f32)
+        assert bl3.h == 164.0f32 && bs3 + 19.0f32 <= ba3
+        let _: UiAction = m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages)
+        let .Some(p0) = find_node_bounds(s, "syn.bp.${presets[0u64].key}") else { assert false; return }
+        let .Some(p1) = find_node_bounds(s, "syn.bp.${presets[1u64].key}") else { assert false; return }
+        let .Some(rot2) = find_node_bounds(s, "syn.b.rot") else { assert false; return }
+        assert p0.x == p1.x && p1.y == p0.y + 20.0f32 && p0.w == 272.0f32
+        assert rot2.y == r2.y + r2.h - 30.0f32
+    }
+}
+
+test "Stages tab keeps created stages reachable on 480x270, 427x240, and 320x240 and stays stacked at 960x540" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let m: Synapse = Synapse.new()
+    m.contacts[1u64].presence.refresh("81|Mira|1", 0u64)
+    m.ui.tab = .Stages
+    for i in 0u64..9u64 {
+        let p: StagePreset = if i % 2u64 == 0u64 { .Lab } else { .Grass }
+        let _ = m.stages.create(p, "Stage ${i + 1u64}")
+    }
+
+    provide { marrow.SimHost(s) } {
+        for (vw, vh) in [(480i32, 270i32), (427i32, 240i32), (320i32, 240i32)] {
+            reset_ui_frame(s, vw, vh)
+            marrow.Ui.set_scroll_offset("syn.stages", 0.0f32)
+            let .Some(r) = studio_bounds(vw.to_f32(), vh.to_f32(), .Stages, true) else { assert false; return }
+            let panel: marrow.Rect = marrow.rect(r.x, r.y + 24.0f32, r.w, r.h - 24.0f32)
+            let _: UiAction = m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages)
+
+            let .Some(cta_r) = find_node_bounds(s, "syn.st.new") else { assert false; return }
+            let .Some(tp1) = find_node_bounds(s, "syn.st.tp.1") else { assert false; return }
+            let .Some(clr1) = find_node_bounds(s, "syn.st.clr.1") else { assert false; return }
+            let .Some(rst1) = find_node_bounds(s, "syn.st.rst.1") else { assert false; return }
+            let .Some(tp2) = find_node_bounds(s, "syn.st.tp.2") else { assert false; return }
+            let .Some(tp3) = find_node_bounds(s, "syn.st.tp.3") else { assert false; return }
+            assert rect_inside(cta_r, panel)
+            assert rect_inside(tp1, panel) && rect_inside(clr1, panel) && rect_inside(rst1, panel)
+            assert rect_inside(tp2, panel) && rect_inside(tp3, panel)
+            assert !rects_overlap(cta_r, tp1) && !rects_overlap(tp1, clr1) && !rects_overlap(clr1, rst1)
+
+            // Presets do not overlap Create CTA or active stage rows.
+            for key in ["lab", "grass", "studio", "night", "arena", "void"] {
+                let .Some(pr) = find_node_bounds(s, "syn.stp.${key}") else { assert false; return }
+                assert rect_inside(pr, panel) && !rects_overlap(pr, cta_r) && !rects_overlap(pr, tp1)
+            }
+
+            // Clicking Go teleports; scrolling reveals stage #9 and makes it clickable.
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+                let _ = st.clicks.insert("syn.st.tp.2")
+            })
+            assert m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages) is .TeleportStage { id: 2u32 }
+
+            reset_ui_frame(s, vw, vh)
+            marrow.Ui.set_scroll_offset("syn.stages", 80.0f32)
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+                let _ = st.clicks.insert("syn.st.tp.9")
+            })
+            assert m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages) is .TeleportStage { id: 9u32 }
+        }
+
+        // Every width from 320 to 427 at height 240 keeps the side-by-side split with room for Go/Clear/Reset.
+        for sw_i in 320i32..428i32 {
+            let .Some(rs) = studio_bounds(sw_i.to_f32(), 240.0f32, .Stages, true) else { assert false; return }
+            let cw_s: f32 = rs.w - 20.0f32
+            let ch_s: f32 = rs.h - 44.0f32
+            let (sl, sc, sa): (marrow.Rect, marrow.Rect, marrow.Rect) = stages_pane_rects(0.0f32, 0.0f32, cw_s, ch_s, true)
+            assert sl.y == sa.y && sl.x + sl.w + 5.0f32 == sa.x && sa.x + sa.w == cw_s
+            assert sc.y + sc.h <= ch_s && sa.y + sa.h <= ch_s && sa.h >= 120.0f32
+            // Active well fits 4px well borders + 7px scrollbar + 88px action buttons with positive margin.
+            assert sa.w >= 110.0f32
+        }
+
+        // Tall viewport: 1920x1080 at scale 2 (960x540) stays stacked at 296x278.
+        reset_ui_frame(s, 960i32, 540i32)
+        marrow.Ui.set_scroll_offset("syn.stages", 0.0f32)
+        let .Some(r2) = studio_bounds(960.0f32, 540.0f32, .Stages, true) else { assert false; return }
+        assert r2.w == 296.0f32 && r2.h == 278.0f32
+        let (sl2, sc2, sa2): (marrow.Rect, marrow.Rect, marrow.Rect) = stages_pane_rects(0.0f32, 0.0f32, 276.0f32, 234.0f32, true)
+        assert sl2.h == 120.0f32 && sc2.y == 150.0f32 && sa2.y == 176.0f32 && sa2.h == 58.0f32
+        let .Some(r300) = studio_bounds(533.0f32, 300.0f32, .Stages, true) else { assert false; return }
+        assert r300.w == 296.0f32
+        let (_, _, sa3): (marrow.Rect, marrow.Rect, marrow.Rect) = stages_pane_rects(0.0f32, 0.0f32, r300.w - 20.0f32, r300.h - 44.0f32, true)
+        assert sa3.h >= 50.0f32
+        let _: UiAction = m.ui.draw_studio(m.contacts[1u64], 1u64, .None, m.stages)
+        let .Some(cta2) = find_node_bounds(s, "syn.st.new") else { assert false; return }
+        let .Some(tp2_1) = find_node_bounds(s, "syn.st.tp.1") else { assert false; return }
+        assert cta2.w == 276.0f32 && tp2_1.y > cta2.y + cta2.h
+    }
+}
