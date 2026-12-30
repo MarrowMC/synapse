@@ -1,0 +1,58 @@
+/// Pure zero-allocation layout helpers for the Studio Chat, Stages, and Build tabs.
+namespace synapse
+
+/// Computes `(threads_well, chat_well)` inside the Chat tab content box `(x, y, w, h)`.
+/// Stacks both wells on tall screens and places them side by side on short viewports
+/// (such as 1080p at GUI scale 4) so the active conversation keeps readable height.
+@budget(max_heap_allocs: 0)
+pub fn chat_pane_rects(x: f32, y: f32, w: f32, h: f32, thread_count: u64) -> (marrow.Rect, marrow.Rect) {
+    let body_y: f32 = y + 20.0f32
+    let bottom_h: f32 = 42.0f32
+    let gap: f32 = 5.0f32
+    let body_h: f32 = std.num.max(36.0f32, h - 20.0f32 - bottom_h - gap)
+    if body_h < 150.0f32 && w >= 240.0f32 {
+        let tl_w: f32 = std.num.clamp(std.f32.floor(w * 0.34f32), 88.0f32, 124.0f32)
+        let chat_w: f32 = w - tl_w - gap
+        return (marrow.rect(x, body_y, tl_w, body_h), marrow.rect(x + tl_w + gap, body_y, chat_w, body_h))
+    }
+    let row_h: f32 = 17.0f32
+    let max_tlh: f32 = std.num.clamp(std.f32.floor(h * 0.30f32), 38.0f32, 72.0f32)
+    let want_tlh: f32 = thread_count.to_f32() * row_h + 4.0f32
+    let tlh: f32 = std.num.clamp(want_tlh, 21.0f32, max_tlh)
+    let wy: f32 = body_y + tlh + gap
+    let wh: f32 = std.num.max(36.0f32, body_h - tlh - gap)
+    (marrow.rect(x, body_y, w, tlh), marrow.rect(x, wy, w, wh))
+}
+
+/// Computes `(presets_well, create_btn, active_well)` inside the Stages content box `(x, y, w, h)`.
+/// Stacks vertically on tall screens and splits side by side on short viewports when stages exist.
+@budget(max_heap_allocs: 0)
+pub fn stages_pane_rects(x: f32, y: f32, w: f32, h: f32, has_active: bool) -> (marrow.Rect, marrow.Rect, marrow.Rect) {
+    let ly: f32 = y + 24.0f32
+    if has_active && h < 224.0f32 && w >= 216.0f32 {
+        let lw: f32 = std.num.clamp(std.f32.floor((w - 5.0f32) * 0.42f32), 104.0f32, 166.0f32)
+        let list_h: f32 = 118.0f32
+        let cta_y: f32 = ly + list_h + 6.0f32
+        let ax: f32 = x + lw + 5.0f32
+        return (
+            marrow.rect(x, ly, lw, list_h),
+            marrow.rect(x, cta_y, lw, 20.0f32),
+            marrow.rect(ax, ly, w - lw - 5.0f32, list_h + 26.0f32),
+        )
+    }
+    let list_h: f32 = if has_active { 120.0f32 } else { h - 54.0f32 }
+    let cta_y: f32 = ly + list_h + 6.0f32
+    let ay: f32 = cta_y + 26.0f32
+    let ah: f32 = if has_active { std.num.max(0.0f32, h - (ay - y)) } else { 0.0f32 }
+    (marrow.rect(x, ly, w, list_h), marrow.rect(x, cta_y, w, 20.0f32), marrow.rect(x, ay, w, ah))
+}
+
+/// Computes `(list_well, meta_y, strip_y, bar_y)` inside the Build content box `(x, y, w, h)`.
+/// Uses an 8-row list on tall screens and a 2x4 grid (`list_well.h == 84`) on short viewports.
+@budget(max_heap_allocs: 0)
+pub fn builder_pane_rects(x: f32, y: f32, w: f32, h: f32) -> (marrow.Rect, f32, f32, f32) {
+    let compact: bool = h < 228.0f32 && w >= 216.0f32
+    let list_h: f32 = if compact { 84.0f32 } else { 164.0f32 }
+    let meta_y: f32 = y + list_h + (if compact { 6.0f32 } else { 8.0f32 })
+    (marrow.rect(x, y, w, list_h), meta_y, meta_y + 13.0f32, y + h - 20.0f32)
+}
